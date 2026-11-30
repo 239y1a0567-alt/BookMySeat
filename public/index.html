@@ -3,69 +3,179 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#f5f4ef">
-    <title>Seatbook — event seats, held fairly</title>
+    <meta name="theme-color" content="#090d18">
+    <meta name="description" content="Discover events, reserve your experience, and book with confidence on SeatBook.">
+    <title>SeatBook — Discover your next experience</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="preconnect" href="https://images.unsplash.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="/styles.css">
   </head>
   <body>
-    <header class="topbar">
-      <a class="brand" href="/">seatbook<span>.</span></a>
-      <div id="account-actions"></div>
+    <header class="site-header">
+      <a class="brand" href="#home" aria-label="SeatBook home">
+        <span class="brand-mark" aria-hidden="true">S</span>
+        <span>Seat<span class="brand-accent">Book</span></span>
+      </a>
+      <button class="menu-toggle" id="menu-toggle" type="button" aria-label="Open navigation" aria-expanded="false">
+        <span></span><span></span><span></span>
+      </button>
+      <nav class="main-nav" id="main-nav" aria-label="Main navigation">
+        <a class="nav-link active" href="#home">Home</a>
+        <a class="nav-link" href="#explore">Explore Events</a>
+        <a class="nav-link" href="#my-bookings">My Bookings</a>
+        <a class="nav-link" href="#about">About</a>
+      </nav>
+      <div id="account-actions" class="account-actions">
+        <a class="login-link" href="#auth-section">Log in</a>
+        <a class="profile-button" href="#auth-section">Get started <span aria-hidden="true">↗</span></a>
+      </div>
     </header>
+
     <main>
-      <section class="hero">
-        <p class="eyebrow">EVENTS, WITHOUT THE GUESSWORK</p>
-        <h1>Good seats.<br><em>No double-booking.</em></h1>
-        <p class="intro">Browse events, hold the seats you want, and confirm when you're ready.</p>
+      <section id="home" class="hero">
+        <img
+          class="hero-image"
+          src="https://images.unsplash.com/photo-1470229722913-7c0e2dbbafd3?auto=format&amp;fit=crop&amp;w=2200&amp;q=88"
+          alt=""
+          fetchpriority="high"
+        >
+        <div class="hero-shade"></div>
+        <div class="hero-content page-width">
+          <div class="hero-copy">
+            <p class="eyebrow hero-eyebrow"><span class="live-dot"></span> YOUR NEXT GREAT NIGHT STARTS HERE</p>
+            <h1>Discover Events.<br><span>Reserve Your Experience.</span></h1>
+            <p class="hero-intro">Find exciting events and book your seats effortlessly. The moments you love, a little closer.</p>
+            <form id="search-form" class="hero-search" role="search">
+              <span class="search-icon" aria-hidden="true">⌕</span>
+              <label class="sr-only" for="event-search">Search events</label>
+              <input id="event-search" type="search" placeholder="Search concerts, sports, experiences..." autocomplete="off">
+              <button type="submit" class="search-submit">Search <span aria-hidden="true">→</span></button>
+            </form>
+            <div class="hero-actions">
+              <a class="button button-accent" href="#explore">Explore events <span aria-hidden="true">↗</span></a>
+              <a class="hero-text-link" href="#about">How SeatBook works <span aria-hidden="true">↓</span></a>
+            </div>
+          </div>
+          <div class="hero-note">
+            <div class="note-icon" aria-hidden="true">◷</div>
+            <div><strong>Your seats, held for you</strong><span>Confirm in time and they’re yours.</span></div>
+          </div>
+          <div class="hero-pagination" aria-hidden="true"><span class="pagination-active"></span><span></span><span></span></div>
+        </div>
       </section>
 
-      <section id="auth-section" class="panel auth-panel">
-        <div class="auth-copy">
-          <p class="eyebrow">WELCOME</p>
-          <h2>Sign in to get started</h2>
-          <p>Create an account or log in to see live availability and reserve seats.</p>
+      <section class="trust-strip" aria-label="SeatBook benefits">
+        <div><span class="benefit-icon" aria-hidden="true">✦</span><span>Find something worth going out for</span></div>
+        <div><span class="benefit-icon" aria-hidden="true">◉</span><span>Live seat availability</span></div>
+        <div><span class="benefit-icon" aria-hidden="true">✓</span><span>Secure, reliable reservations</span></div>
+      </section>
+
+      <section id="auth-section" class="auth-section page-width">
+        <div class="auth-message">
+          <p class="eyebrow">WELCOME TO SEATBOOK</p>
+          <h2>Make room for<br><span>something memorable.</span></h2>
+          <p>Sign in to browse live availability, create an event, or pick up where you left off.</p>
+          <div class="auth-perks"><span>✓ No double-booked seats</span><span>✓ Holds with a clear countdown</span></div>
         </div>
-        <div class="auth-forms">
+        <div class="auth-card">
+          <div class="auth-card-heading">
+            <span class="auth-icon" aria-hidden="true">✦</span>
+            <div><p class="eyebrow">YOUR SEAT IS WAITING</p><h2 id="auth-heading">Welcome back</h2></div>
+          </div>
           <form id="auth-form">
-            <label>Email<input name="email" type="email" required autocomplete="email"></label>
-            <label>Password<input name="password" type="password" required minlength="8" autocomplete="current-password"></label>
-            <button type="submit" class="primary" id="auth-submit">Log in</button>
-            <button type="button" class="text-button" id="auth-toggle">Need an account? Sign up</button>
+            <label for="auth-email">Email address</label>
+            <input id="auth-email" name="email" type="email" placeholder="you@example.com" required autocomplete="email">
+            <label for="auth-password">Password</label>
+            <input id="auth-password" name="password" type="password" placeholder="At least 8 characters" required minlength="8" autocomplete="current-password">
+            <button type="submit" class="button button-accent auth-submit" id="auth-submit">Sign in <span aria-hidden="true">→</span></button>
+            <p class="auth-switch"><span id="auth-switch-copy">New to SeatBook?</span> <button type="button" class="inline-button" id="auth-toggle">Create an account</button></p>
           </form>
         </div>
       </section>
 
-      <div id="signed-in" hidden>
-        <section class="panel create-panel">
-          <div>
-            <p class="eyebrow">HOST SOMETHING</p>
-            <h2>Create an event</h2>
+      <div id="member-app" hidden>
+        <section class="host-banner page-width" aria-labelledby="create-heading">
+          <div class="host-copy">
+            <span class="host-symbol" aria-hidden="true">✳</span>
+            <div><p class="eyebrow">BRING PEOPLE TOGETHER</p><h2 id="create-heading">Hosting an event?</h2><p>Set your capacity and let the right people find you.</p></div>
           </div>
           <form id="event-form" class="create-form">
-            <label>Event name<input name="name" maxlength="160" required placeholder="e.g. Summer rooftop show"></label>
-            <label>Seat capacity<input name="capacity" type="number" min="1" max="1000000" required placeholder="120"></label>
-            <button class="primary" type="submit">Create event</button>
+            <label class="sr-only" for="event-name">Event name</label>
+            <input id="event-name" name="name" maxlength="160" required placeholder="Give your event a name">
+            <label class="sr-only" for="event-capacity">Seat capacity</label>
+            <input id="event-capacity" name="capacity" type="number" min="1" max="1000000" required placeholder="Capacity" aria-label="Seat capacity">
+            <button class="button button-light" type="submit"><span>Create event</span><span aria-hidden="true">＋</span></button>
           </form>
         </section>
 
-        <section class="content-section">
-          <div class="section-heading">
-            <div><p class="eyebrow">FIND YOUR NEXT THING</p><h2>Upcoming events</h2></div>
-            <span id="refresh-note" class="muted">Availability refreshes automatically</span>
+        <section id="explore" class="events-section page-width">
+          <div class="section-topline">
+            <div>
+              <p class="eyebrow">FEATURED EVENTS · LIVE INVENTORY</p>
+              <h2>Find your <span>next thing.</span></h2>
+              <p class="section-description">A good story starts with showing up.</p>
+            </div>
+            <span class="live-availability"><span class="live-dot"></span> Live availability</span>
           </div>
-          <div id="events" class="event-grid"></div>
+          <div class="event-controls">
+            <div class="category-filters" role="group" aria-label="Filter events by category">
+              <button type="button" class="filter-chip selected" data-filter="all" aria-pressed="true">All events</button>
+              <button type="button" class="filter-chip" data-filter="music">Music</button>
+              <button type="button" class="filter-chip" data-filter="sports">Sports</button>
+              <button type="button" class="filter-chip" data-filter="workshops">Workshops</button>
+              <button type="button" class="filter-chip" data-filter="culture">Culture</button>
+              <button type="button" class="filter-chip" data-filter="shows">Shows</button>
+            </div>
+            <span id="event-count" class="event-count"></span>
+          </div>
+          <div id="events" class="event-grid" aria-live="polite">
+            <div class="loading-card"><span class="spinner"></span>Finding your next experience…</div>
+          </div>
         </section>
 
-        <section class="content-section">
-          <div class="section-heading">
-            <div><p class="eyebrow">YOUR RESERVATIONS</p><h2>My bookings</h2></div>
+        <section id="my-bookings" class="bookings-section">
+          <div class="page-width">
+            <div class="section-topline booking-heading">
+              <div><p class="eyebrow">ALL YOUR PLANS, IN ONE PLACE</p><h2>Your <span>bookings.</span></h2><p class="section-description">Holds, confirmations, and everything in between.</p></div>
+              <div class="booking-filters" role="group" aria-label="Filter my bookings">
+                <button type="button" class="booking-filter selected" data-booking-filter="all" aria-pressed="true">All</button>
+                <button type="button" class="booking-filter" data-booking-filter="hold">Holds</button>
+                <button type="button" class="booking-filter" data-booking-filter="booking">Bookings</button>
+              </div>
+            </div>
+            <div id="reservations" class="reservation-grid" aria-live="polite">
+              <div class="loading-card"><span class="spinner"></span>Loading your reservations…</div>
+            </div>
           </div>
-          <div id="reservations" class="reservation-list"></div>
         </section>
       </div>
-      <div id="notice" role="status" aria-live="polite"></div>
+
+      <section id="about" class="about-section page-width">
+        <div class="about-heading"><p class="eyebrow">THE GOOD PART IS GETTING THERE</p><h2>Less refreshing.<br><span>More experiencing.</span></h2></div>
+        <div class="steps-grid">
+          <article class="step-card"><span class="step-number">01</span><span class="step-icon" aria-hidden="true">⌕</span><h3>Find your event</h3><p>Explore what’s happening and check availability as it changes.</p></article>
+          <article class="step-card"><span class="step-number">02</span><span class="step-icon" aria-hidden="true">◷</span><h3>Hold your seats</h3><p>Choose the seats you need. Your hold comes with a visible timer.</p></article>
+          <article class="step-card"><span class="step-number">03</span><span class="step-icon" aria-hidden="true">↗</span><h3>Make it official</h3><p>Confirm your hold and find every reservation in one place.</p></article>
+        </div>
+      </section>
     </main>
-    <footer><span>Seatbook</span><span>Seats accounted for, from hold to booking.</span></footer>
+
+    <footer class="site-footer">
+      <div class="footer-main page-width">
+        <div><a class="brand footer-brand" href="#home"><span class="brand-mark" aria-hidden="true">S</span><span>Seat<span class="brand-accent">Book</span></span></a><p>Make plans worth keeping.</p></div>
+        <div class="footer-links"><a href="#home">Home</a><a href="#explore">Explore events</a><a href="#my-bookings">My bookings</a><a href="#about">About us</a></div>
+        <a class="back-top" href="#home">Back to top <span aria-hidden="true">↑</span></a>
+      </div>
+      <div class="footer-bottom page-width"><span>© <span id="year"></span> SeatBook. Made for moments that matter.</span><span>Every seat counts.</span></div>
+    </footer>
+
+    <dialog id="event-dialog" class="event-dialog" aria-labelledby="dialog-title">
+      <button type="button" class="dialog-close" id="dialog-close" aria-label="Close event details">×</button>
+      <div id="dialog-content"></div>
+    </dialog>
+    <div id="notice" class="toast" role="status" aria-live="polite"></div>
     <script src="/app.js" defer></script>
   </body>
 </html>
