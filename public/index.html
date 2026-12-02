@@ -26,6 +26,7 @@
         <a class="nav-link" href="#explore">Explore Events</a>
         <a class="nav-link" href="#my-bookings">My Bookings</a>
         <a class="nav-link" href="#about">About</a>
+        <a class="nav-link" href="#admin-dashboard" id="admin-nav-link" hidden>Admin</a>
       </nav>
       <div id="account-actions" class="account-actions">
         <a class="login-link" href="#auth-section">Log in</a>
@@ -37,7 +38,7 @@
       <section id="home" class="hero">
         <img
           class="hero-image"
-          src="https://images.unsplash.com/photo-1470229722913-7c0e2dbbafd3?auto=format&amp;fit=crop&amp;w=2200&amp;q=88"
+          src="/images/events/demo-ent-live-music.jpg"
           alt=""
           fetchpriority="high"
         >
@@ -96,6 +97,10 @@
       </section>
 
       <div id="member-app" hidden>
+        <section id="admin-dashboard" class="admin-dashboard page-width" hidden>
+          <div id="admin-root"></div>
+        </section>
+
         <section class="host-banner page-width" aria-labelledby="create-heading">
           <div class="host-copy">
             <span class="host-symbol" aria-hidden="true">✳</span>
@@ -106,6 +111,8 @@
             <input id="event-name" name="name" maxlength="160" required placeholder="Give your event a name">
             <label class="sr-only" for="event-capacity">Seat capacity</label>
             <input id="event-capacity" name="capacity" type="number" min="1" max="1000000" required placeholder="Capacity" aria-label="Seat capacity">
+            <label class="sr-only" for="event-seats-per-row">Seats per row</label>
+            <input id="event-seats-per-row" name="seatsPerRow" type="number" min="2" max="12" value="6" required placeholder="Seats per row" aria-label="Seats per row">
             <button class="button button-light" type="submit"><span>Create event</span><span aria-hidden="true">＋</span></button>
           </form>
         </section>
@@ -119,18 +126,7 @@
             </div>
             <span class="live-availability"><span class="live-dot"></span> Live availability</span>
           </div>
-          <div class="event-controls">
-            <div class="category-filters" role="group" aria-label="Filter events by category">
-              <button type="button" class="filter-chip selected" data-filter="all" aria-pressed="true">All events</button>
-              <button type="button" class="filter-chip" data-filter="music">Music</button>
-              <button type="button" class="filter-chip" data-filter="sports">Sports</button>
-              <button type="button" class="filter-chip" data-filter="workshops">Workshops</button>
-              <button type="button" class="filter-chip" data-filter="culture">Culture</button>
-              <button type="button" class="filter-chip" data-filter="shows">Shows</button>
-            </div>
-            <span id="event-count" class="event-count"></span>
-          </div>
-          <div id="events" class="event-grid" aria-live="polite">
+          <div id="events" class="catalog-root" aria-live="polite">
             <div class="loading-card"><span class="spinner"></span>Finding your next experience…</div>
           </div>
         </section>
@@ -176,6 +172,7 @@
       <div id="dialog-content"></div>
     </dialog>
     <div id="notice" class="toast" role="status" aria-live="polite"></div>
+    <script src="/catalog.js" defer></script>
     <script src="/app.js" defer></script>
   </body>
 </html>

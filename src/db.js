@@ -2,13 +2,14 @@ import "dotenv/config";
 import pg from "pg";
 
 const { Pool } = pg;
+const connectionString = process.env.POSTGRES_SOURCE_URL || process.env.DATABASE_URL;
 
-if (!process.env.DATABASE_URL) {
-  throw new Error("DATABASE_URL must be set");
+if (!connectionString) {
+  throw new Error("POSTGRES_SOURCE_URL or DATABASE_URL must be set for PostgreSQL data import.");
 }
 
 export const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
+  connectionString,
   ssl: process.env.PGSSLMODE === "require" ? { rejectUnauthorized: false } : undefined,
 });
 
