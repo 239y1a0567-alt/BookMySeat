@@ -22,10 +22,10 @@ try {
   if (cityUpdates.length) await Event.bulkWrite(cityUpdates);
 
   const bookings = await Booking.find({
-    $or: [{ city: { $exists: false } }, { startsAt: { $exists: false } }],
+    $or: [{ city: { $exists: false } }, { startsAt: { $exists: false } }, { endsAt: { $exists: false } }],
   }).select("_id eventId").lean();
   const bookingEventIds = [...new Set(bookings.map((booking) => booking.eventId))];
-  const bookingEvents = await Event.find({ _id: { $in: bookingEventIds } }).select("_id city startsAt").lean();
+  const bookingEvents = await Event.find({ _id: { $in: bookingEventIds } }).select("_id city startsAt endsAt").lean();
   const eventById = new Map(bookingEvents.map((event) => [event._id, event]));
   const bookingUpdates = bookings.map((booking) => {
     const event = eventById.get(booking.eventId);
@@ -36,13 +36,24 @@ try {
           $set: {
             city: event?.city || null,
             startsAt: event?.startsAt || null,
+            endsAt: event?.endsAt || null,
           },
         },
       },
     };
   });
   if (bookingUpdates.length) await Booking.bulkWrite(bookingUpdates);
-  console.log(`MongoDB collections and indexes are ready; normalized ${cityUpdates.length} event cities and backfilled ${bookingUpdates.length} bookings.`);
+  const legacyBookings = await Booking.find({
+    $or: [{ confirmationId: { $exists: false } }, { paymentStatus: { $exists: false } }],
+  }).select("_id").lean();
+  const legacyUpdates = legacyBookings.map((booking) => ({
+    updateOne: {
+      filter: { _id: booking._id },
+      update: { $set: { confirmationId: `legacy-${booking._id}`, paymentStatus: "legacy" } },
+    },
+  }));
+  if (legacyUpdates.length) await Booking.bulkWrite(legacyUpdates);
+  console.log(`MongoDB collections and indexes are ready; normalized ${cityUpdates.length} event cities and backfilled ${bookingUpdates.length} event snapshots and ${legacyUpdates.length} legacy booking records.`);
 } finally {
   await closeDatabase();
 }

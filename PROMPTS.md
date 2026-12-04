@@ -53,3 +53,12 @@ The booking-system notes below describe the original PostgreSQL implementation. 
 - **Environment correction:** the installed MongoDB Windows service could not be reconfigured without administrator access. Rather than modify or stop that service, use a separate user-owned replica-set instance with its own persistent data directory and port.
 - **Scope correction:** the PostgreSQL source has no payments table or payment records. Create the required empty `payments` collection, but do not fabricate transactions or imply that payment processing exists.
 
+## Payment flow and deployment readiness
+
+- **AI assistance:** reviewed the existing SeatBook booking and payment implementation, integrated the checkout UI with its current MongoDB holds and payment records, and kept test credentials out of frontend code. Payment integration tests use a mocked Razorpay API; no live payment or public deployment is claimed.
+- **Payment corrections:** do not confirm a booking from the browser callback alone. Verify the Razorpay signature and captured payment with the server, reconcile the hold in a MongoDB transaction, and request a refund when a captured payment arrives after its hold expires. Store the gateway-reported method for payment history.
+- **Hold TTL correction:** changed the configured local/default hold duration from five minutes to two minutes (`HOLD_TTL_SECONDS=120`) while retaining database-backed expiry and seat release logic.
+- **Deployment review:** the project is a same-origin Express app locally. For Vercel static hosting plus a Render API, keep browser `/api/*` calls on the Vercel origin and proxy them to Render rather than changing the existing login cookie to cross-site mode. The Render health endpoint checks MongoDB readiness.
+- **Secret hygiene:** `.env` and `.env.*` are ignored, with only `.env.example` allowed. The local `.env` is not tracked. A scan of reachable Git history found no committed `.env` files or common credential patterns; scan again before any push.
+- **Testing:** `npm run build`, syntax checks, the MongoDB booking/payment integration suite, localhost HTTP checks, and an API assertion for the configured 120-second hold were run during preparation. Provider deployment, Atlas connectivity, Razorpay credentials, and production checkout still require the account owner to configure provider secrets and verify the live URLs.
+

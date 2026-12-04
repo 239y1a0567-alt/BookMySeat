@@ -1,3 +1,4 @@
+
 import { closeDatabase, connectDatabase } from "./config/db.js";
 import { User } from "./mongo/models.js";
 

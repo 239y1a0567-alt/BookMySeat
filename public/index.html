@@ -144,6 +144,15 @@
             <div id="reservations" class="reservation-grid" aria-live="polite">
               <div class="loading-card"><span class="spinner"></span>Loading your reservations…</div>
             </div>
+            <section class="payment-history-section" aria-labelledby="payment-history-heading">
+              <div class="payment-history-heading">
+                <div><p class="eyebrow">TRANSACTION RECORD</p><h3 id="payment-history-heading">Payment history</h3></div>
+                <button type="button" class="text-action" id="refresh-payments">Refresh</button>
+              </div>
+              <div id="payments" class="payment-history-list" aria-live="polite">
+                <div class="loading-card"><span class="spinner"></span>Loading your payment history…</div>
+              </div>
+            </section>
           </div>
         </section>
       </div>

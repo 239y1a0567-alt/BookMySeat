@@ -293,6 +293,57 @@ h1, h2, h3 { font-family: Manrope, sans-serif; }
 .quiet-button:hover { color: var(--text); text-decoration: underline; }
 .quiet-button:disabled, .compact-button:disabled { opacity: .55; cursor: wait; }
 .booking-empty { min-height: 170px; }
+.payment-history-section { display: grid; gap: 12px; margin-top: 40px; }
+.payment-history-heading, .admin-subheading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.payment-history-heading h3 { margin: 0; font-size: 19px; }
+.payment-history-heading .eyebrow { margin-bottom: 5px; }
+.payment-history-list { display: grid; gap: 8px; }
+.payment-history-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 14px; padding: 13px 15px; border: 1px solid var(--line); border-radius: 9px; background: rgba(255,255,255,.02); }
+.payment-history-event, .payment-history-amount { display: grid; gap: 4px; min-width: 0; }
+.payment-history-event strong, .payment-history-amount strong { overflow: hidden; color: var(--text); font-size: 10px; text-overflow: ellipsis; }
+.payment-history-event span, .payment-history-amount span { overflow-wrap: anywhere; color: var(--muted); font-size: 8px; }
+.payment-history-amount { text-align: right; }
+.payment-status { display: inline-flex; align-items: center; padding: 5px 8px; border: 1px solid var(--line); border-radius: 30px; color: var(--muted); font-size: 8px; font-weight: 700; white-space: nowrap; }
+.payment-status.status-captured, .payment-status.status-refunded { border-color: rgba(103,220,160,.25); background: rgba(103,220,160,.08); color: var(--green); }
+.payment-status.status-failed, .payment-status.status-refund_failed { border-color: rgba(255,115,115,.25); background: rgba(255,115,115,.08); color: #ff9a9a; }
+.payment-status.status-refund_required { border-color: rgba(255,194,88,.25); background: rgba(255,194,88,.08); color: var(--amber); }
+.payment-empty { min-height: 120px; }
+.booking-payment-details { display: grid; gap: 4px; margin-top: 9px; color: #bdc9da; font-size: 8px; overflow-wrap: anywhere; }
+.event-date-picker { display: grid; gap: 7px; max-width: 420px; margin-top: 17px; color: var(--muted); font-size: 9px; font-weight: 700; }
+.event-date-picker select { min-height: 39px; padding: 0 11px; border: 1px solid var(--line); border-radius: 6px; background: #101827; color: var(--text); font-size: 10px; }
+.dialog-payment-page { display: grid; gap: 12px; padding: 17px; border: 1px solid rgba(195,245,106,.17); border-radius: 10px; background: rgba(195,245,106,.035); }
+.dialog-payment-page h3 { margin: 0; font-size: 18px; }
+.payment-failed-page { border-color: rgba(255,115,115,.28); }
+.payment-failed-page h3 { color: #ff9a9a; }
+.payment-review-details, .payment-breakdown { display: grid; gap: 7px; }
+.payment-review-details span, .payment-methods, .payment-expiry { color: var(--muted); font-size: 9px; }
+.payment-breakdown { padding: 11px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.payment-breakdown p { display: flex; justify-content: space-between; gap: 12px; margin: 0; color: var(--muted); font-size: 10px; }
+.payment-breakdown strong { color: var(--text); }
+.payment-breakdown .payment-total { padding-top: 7px; border-top: 1px solid var(--line); color: var(--text); font-weight: 700; }
+.payment-error { margin: 0; color: #ff9a9a; font-size: 9px; }
+.payment-expiry { margin: 0; }
+.payment-expiry strong { color: var(--accent); font-variant-numeric: tabular-nums; }
+.payment-method-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 8px; }
+.payment-method-grid button { display: flex; min-height: 45px; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px; background: rgba(255,255,255,.025); color: var(--text); cursor: pointer; font: inherit; font-size: 9px; font-weight: 700; text-align: left; transition: border-color .2s ease, background .2s ease, transform .2s ease; }
+.payment-method-grid button:hover { transform: translateY(-1px); border-color: rgba(195,245,106,.5); background: rgba(195,245,106,.08); }
+.payment-method-grid button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.payment-method-grid button span { display: grid; width: 23px; height: 23px; flex: 0 0 auto; place-items: center; border-radius: 6px; background: rgba(195,245,106,.1); color: var(--accent); font-weight: 800; }
+.payment-success-page { display: grid; gap: 11px; }
+.payment-success-page > .eyebrow { color: var(--green); }
+.payment-success-details { display: grid; gap: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.payment-success-details p { display: grid; grid-template-columns: minmax(105px, .7fr) minmax(0, 1.3fr); gap: 10px; margin: 0; padding: 8px 10px; border-bottom: 1px solid var(--line); font-size: 9px; }
+.payment-success-details p:last-child { border-bottom: 0; }
+.payment-success-details span { color: var(--muted); }
+.payment-success-details strong { overflow-wrap: anywhere; color: var(--text); text-align: right; }
+.admin-payment-filters { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin: 14px 0; }
+.admin-payment-filters label { display: grid; gap: 6px; color: var(--muted); font-size: 9px; }
+.admin-payment-filters input, .admin-payment-filters select { min-height: 37px; padding: 0 10px; border: 1px solid var(--line); border-radius: 6px; background: #101827; color: var(--text); color-scheme: dark; font-size: 9px; }
+.admin-payment-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; margin: 14px 0 20px; }
+.admin-payment-metrics article { display: grid; gap: 6px; padding: 13px; border: 1px solid var(--line); border-radius: 8px; background: rgba(255,255,255,.02); }
+.admin-payment-metrics span { color: var(--muted); font-size: 8px; }
+.admin-payment-metrics strong { color: var(--accent); font-size: 13px; }
+.admin-subheading h4 { margin: 0; font-size: 13px; }
 .reservation-hold-timer { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 12px; margin-top: 12px; padding: 10px; border: 1px solid rgba(103, 220, 160, .13); border-radius: 8px; background: rgba(5, 10, 18, .34); }
 .reservation-hold-timer .eyebrow { width: 100%; margin: 0; font-size: 7px; }
 .countdown-caption { color: var(--muted); font-size: 8px; }
@@ -522,6 +573,12 @@ h1, h2, h3 { font-family: Manrope, sans-serif; }
   .status-pill { align-self: flex-start; }
   .reservation-title-row h3 { font-size: 11px; }
   .reservation-detail { margin-top: 5px; font-size: 8px; line-height: 1.5; }
+  .payment-history-row { grid-template-columns: minmax(0, 1fr) auto; gap: 9px; padding: 11px; }
+  .payment-history-row .payment-status { grid-column: 1 / -1; justify-self: start; }
+  .payment-history-amount strong { font-size: 9px; }
+  .admin-payment-metrics { grid-template-columns: 1fr; }
+  .admin-payment-filters { display: grid; grid-template-columns: 1fr 1fr; }
+  .admin-payment-filters label:nth-child(3), .admin-payment-filters .button { grid-column: 1 / -1; }
   .reservation-hold-timer { gap: 7px; padding: 8px; }
   .reservation-actions { gap: 7px; margin-top: 8px; }
   .compact-button { min-height: 28px; padding: 0 8px; font-size: 7px; }

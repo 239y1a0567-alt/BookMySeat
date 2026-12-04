@@ -2,12 +2,14 @@ import express from "express";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   Booking,
   Category,
   Event,
   Hold,
+  Payment,
   Seat,
   User,
   Venue,
@@ -27,15 +29,27 @@ if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) {
 
 const app = express();
 const port = process.env.PORT === undefined ? 3000 : Number(process.env.PORT);
-const holdTtlSeconds = Number(process.env.HOLD_TTL_SECONDS || 300);
+const holdTtlSeconds = Number(process.env.HOLD_TTL_SECONDS || 120);
+const taxPercent = Number(process.env.GST_PERCENT || 0);
 const cookieName = "seatbook_token";
 
 if (!Number.isInteger(holdTtlSeconds) || holdTtlSeconds < 1 || holdTtlSeconds > 86400) {
   throw new Error("HOLD_TTL_SECONDS must be an integer between 1 and 86400");
 }
+if (!Number.isFinite(taxPercent) || taxPercent < 0 || taxPercent > 100) {
+  throw new Error("GST_PERCENT must be a number between 0 and 100");
+}
 
 app.disable("x-powered-by");
+app.post("/api/payments/webhook", express.raw({ type: "application/json", limit: "64kb" }), handleRazorpayWebhook);
 app.use(express.json({ limit: "16kb" }));
+app.get("/healthz", (_req, res) => {
+  const connected = mongoose.connection.readyState === 1;
+  return res.status(connected ? 200 : 503).json({
+    status: connected ? "ok" : "unavailable",
+    database: connected ? "connected" : "disconnected",
+  });
+});
 app.use((req, _res, next) => {
   req.cookies = Object.fromEntries(
     (req.headers.cookie || "")
@@ -115,6 +129,7 @@ function asPlainEvent(event) {
     venue: doc.venue,
     city: doc.city,
     starts_at: doc.startsAt,
+    ends_at: doc.endsAt,
     price_per_seat: doc.pricePerSeat?.toString() ?? null,
     currency: doc.currency,
     seating_mode: doc.seatingMode,
@@ -158,6 +173,8 @@ function parseEventInput(body = {}) {
   const currency = String(body.currency || "INR").trim().toUpperCase();
   const rawStart = String(body.startsAt || "").trim();
   const startsAt = rawStart ? new Date(rawStart) : null;
+  const rawEnd = String(body.endsAt || "").trim();
+  const endsAt = rawEnd ? new Date(rawEnd) : null;
   const imageUrl = String(body.imageUrl || "").trim() || null;
   const seatingMode = body.seatingMode || "reserved";
 
@@ -179,6 +196,9 @@ function parseEventInput(body = {}) {
   }
   if (!/^[A-Z]{3}$/.test(currency)) return { error: "Currency must be a three-letter currency code." };
   if (startsAt && Number.isNaN(startsAt.getTime())) return { error: "Enter a valid event date and time." };
+  if (endsAt && Number.isNaN(endsAt.getTime())) return { error: "Enter a valid event end date and time." };
+  if (endsAt && !startsAt) return { error: "Set an event start date before its end date." };
+  if (startsAt && endsAt && endsAt <= startsAt) return { error: "The event end time must be after its start time." };
   if (!["reserved", "general"].includes(seatingMode)) {
     return { error: "Choose assigned seating or general admission." };
   }
@@ -203,6 +223,7 @@ function parseEventInput(body = {}) {
     venue,
     city,
     startsAt: startsAt || null,
+    endsAt: endsAt || null,
     price: price === null ? null : mongoose.Types.Decimal128.fromString(String(price)),
     currency,
     seatingMode,
@@ -248,6 +269,26 @@ async function reservationTotals(eventId, session, now = new Date()) {
 
 function normalizeCity(value) {
   return String(value || "").trim().toLowerCase();
+}
+
+function parseUtcDate(value) {
+  if (value === undefined || value === "") return { date: null };
+  const text = String(value);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) return { error: "Enter dates in YYYY-MM-DD format." };
+  const date = new Date(`${text}T00:00:00.000Z`);
+  if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== text) {
+    return { error: "Enter a valid calendar date." };
+  }
+  return { date };
+}
+
+function nextUtcDate(date) {
+  return new Date(date.getTime() + 24 * 60 * 60 * 1000);
+}
+
+function isSameUtcDate(value, date) {
+  const parsed = new Date(value);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date.toISOString().slice(0, 10);
 }
 
 function parseEventFilters(query) {
@@ -326,6 +367,15 @@ async function buildReservation(item, eventById, categoryById, parentById, userB
     idempotency_key: item.kind === "booking" ? item.idempotencyKey : null,
     city: item.kind === "booking" ? (item.city || event?.city || null) : (event?.city || null),
     starts_at: item.kind === "booking" ? (item.startsAt || event?.startsAt || null) : (event?.startsAt || null),
+    ends_at: item.kind === "booking" ? (item.endsAt || event?.endsAt || null) : (event?.endsAt || null),
+    booked_at: item.kind === "booking" ? item.createdAt : null,
+    confirmation_id: item.kind === "booking" ? item.confirmationId : null,
+    payment_status: item.kind === "booking" ? item.paymentStatus : null,
+    payment_id: item.kind === "booking" ? item.paymentId : null,
+    subtotal_minor: item.kind === "booking" ? item.subtotalMinor : null,
+    tax_minor: item.kind === "booking" ? item.taxMinor : null,
+    amount_minor: item.kind === "booking" ? item.amountMinor : null,
+    currency: item.kind === "booking" ? item.currency : (event?.currency || "INR"),
     seating_mode: event?.seatingMode || "reserved",
     is_demo: event?.isDemo || false,
     category_id: event?.categoryId ?? null,
@@ -362,6 +412,436 @@ async function reservationRows({ userId = null, admin = false } = {}) {
     users.forEach((user) => userById.set(user._id, user));
   }
   return Promise.all(items.map((item) => buildReservation(item, eventById, categoryById, parentById, admin ? userById : null)));
+}
+
+function getRazorpayConfig() {
+  const keyId = process.env.RAZORPAY_KEY_ID || "";
+  const keySecret = process.env.RAZORPAY_KEY_SECRET || "";
+  const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET || "";
+  if (!keyId.startsWith("rzp_test_") || !keySecret || !webhookSecret) return null;
+  return { keyId, keySecret, webhookSecret };
+}
+
+function calculatePaymentAmounts(event, seats) {
+  if (!event.pricePerSeat) return { subtotalMinor: 0, taxMinor: 0, amountMinor: 0 };
+  if (event.currency !== "INR") throw new Error("Online payments are currently available for INR ticket prices only.");
+  const price = event.pricePerSeat.toString();
+  const match = /^(\d+)(?:\.(\d{1,2}))?$/.exec(price);
+  if (!match) throw new Error("Ticket price must have no more than two decimal places.");
+  const unitMinor = Number(match[1]) * 100 + Number((match[2] || "").padEnd(2, "0"));
+  const subtotalMinor = unitMinor * seats;
+  const taxMinor = Math.round(subtotalMinor * taxPercent / 100);
+  const amountMinor = subtotalMinor + taxMinor;
+  if (![subtotalMinor, taxMinor, amountMinor].every(Number.isSafeInteger)) {
+    throw new Error("The calculated payment amount is too large.");
+  }
+  return { subtotalMinor, taxMinor, amountMinor };
+}
+
+function razorpayOrderResponse(payment, event, hold) {
+  return {
+    payment: {
+      id: payment._id,
+      status: payment.status,
+      order_id: payment.orderId,
+      amount: payment.amountMinor,
+      subtotal: payment.subtotalMinor,
+      tax: payment.taxMinor,
+      currency: payment.currency,
+      hold_id: hold?._id ?? payment.holdId,
+      event_id: event?._id ?? payment.eventId,
+      event_name: event?.name || "Event",
+      city: event?.city || null,
+      starts_at: event?.startsAt || null,
+      ends_at: event?.endsAt || null,
+      seat_numbers: hold?.seatNumbers || [],
+      expires_at: hold?.expiresAt || null,
+    },
+    key_id: getRazorpayConfig()?.keyId || null,
+  };
+}
+
+async function razorpayRequest(path, { method = "GET", body } = {}) {
+  const config = getRazorpayConfig();
+  if (!config) throw new Error("Razorpay test credentials and webhook secret are not configured.");
+  const response = await fetch(`https://api.razorpay.com/v1${path}`, {
+    method,
+    headers: {
+      Authorization: `Basic ${Buffer.from(`${config.keyId}:${config.keySecret}`).toString("base64")}`,
+      ...(body ? { "Content-Type": "application/json" } : {}),
+    },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+  let result;
+  try {
+    result = await response.json();
+  } catch {
+    throw new Error("Razorpay returned an invalid response.");
+  }
+  if (!response.ok) throw new Error("Razorpay could not process the payment request.");
+  return result;
+}
+
+function safeHexEqual(actual, expected) {
+  if (typeof actual !== "string" || !/^[0-9a-f]{64}$/i.test(actual)) return false;
+  const actualBytes = Buffer.from(actual, "hex");
+  const expectedBytes = Buffer.from(expected, "hex");
+  return actualBytes.length === expectedBytes.length && timingSafeEqual(actualBytes, expectedBytes);
+}
+
+async function createRazorpayOrder(req, res, next) {
+  const holdId = routeId(req.params.holdId);
+  const idempotencyKey = String(req.get("Idempotency-Key") || "").trim();
+  if (!holdId) return sendError(res, 404, "Hold not found.");
+  if (!idempotencyKey || idempotencyKey.length > 200) {
+    return sendError(res, 400, "A valid Idempotency-Key header is required.");
+  }
+  let paymentId;
+  let shouldCreateOrder = false;
+  try {
+    const outcome = await withTransaction(async (session) => {
+      const previousAttempt = await Payment.findOne({
+        userId: req.user.id,
+        idempotencyKey,
+      }).session(session);
+      if (previousAttempt) {
+        if (previousAttempt.holdId !== holdId) {
+          return { error: [409, "This idempotency key is already associated with another hold."] };
+        }
+        return previousAttempt.status === "pending"
+          ? { payment: previousAttempt }
+          : { error: [409, "This payment attempt cannot be reused. Start a new payment attempt."] };
+      }
+
+      const found = await Hold.findOne({ _id: holdId, userId: req.user.id }).select("eventId").session(session);
+      if (!found) return { error: [404, "Hold not found."] };
+      const event = await lockEvent(found.eventId, session);
+      if (!event || event.status !== "published") return { error: [404, "Event not found."] };
+      await expireEventHolds(event._id, session);
+      const hold = await Hold.findOne({ _id: holdId, userId: req.user.id }).session(session);
+      if (!hold || hold.status !== "active" || hold.expiresAt <= new Date()) {
+        return { error: [409, "This hold has expired or is no longer active."] };
+      }
+
+      let amounts;
+      try {
+        amounts = calculatePaymentAmounts(event, hold.seats);
+      } catch (error) {
+        return { error: [400, error.message] };
+      }
+      if (!amounts.amountMinor) return { freeBooking: true };
+      if (!getRazorpayConfig()) {
+        return { error: [503, "Razorpay TEST mode is not configured. Add test API keys and a webhook secret."] };
+      }
+
+      const inProgress = await Payment.findOne({
+        holdId,
+        status: { $in: ["creating", "pending", "captured", "refund_required", "refunded", "refund_failed"] },
+      }).sort({ createdAt: -1 }).session(session);
+      if (inProgress) {
+        if (inProgress.status === "pending") return { payment: inProgress };
+        if (inProgress.status === "creating") return { error: [409, "A payment order is already being created. Retry shortly."] };
+        return { error: [409, "This hold already has a completed payment attempt."] };
+      }
+
+      const payment = new Payment({
+        _id: await nextId("payments", session),
+        holdId,
+        eventId: event._id,
+        userId: req.user.id,
+        idempotencyKey,
+        status: "creating",
+        ...amounts,
+        currency: event.currency,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      await payment.save({ session });
+      return { payment, event, hold, create: true };
+    });
+    if (outcome.error) return sendError(res, outcome.error[0], outcome.error[1]);
+    if (outcome.freeBooking) {
+      return res.json({ free_booking: true });
+    }
+
+    paymentId = outcome.payment._id;
+    if (!outcome.create) return res.json(razorpayOrderResponse(outcome.payment, null, null));
+    shouldCreateOrder = true;
+    const razorpayOrder = await razorpayRequest("/orders", {
+      method: "POST",
+      body: {
+        amount: outcome.payment.amountMinor,
+        currency: outcome.payment.currency,
+        receipt: `seatbook_${outcome.payment._id}`,
+        notes: {
+          seatbook_payment_id: String(outcome.payment._id),
+          seatbook_hold_id: String(holdId),
+          seatbook_user_id: String(req.user.id),
+        },
+      },
+    });
+    if (
+      typeof razorpayOrder.id !== "string" ||
+      razorpayOrder.amount !== outcome.payment.amountMinor ||
+      razorpayOrder.currency !== outcome.payment.currency
+    ) {
+      throw new Error("Razorpay returned an order with unexpected payment details.");
+    }
+    const updated = await Payment.findOneAndUpdate(
+      { _id: paymentId, status: "creating" },
+      { $set: { orderId: razorpayOrder.id, status: "pending", updatedAt: new Date() } },
+      { new: true },
+    );
+    if (!updated) return sendError(res, 409, "The payment order could not be saved.");
+    return res.status(201).json(razorpayOrderResponse(updated, outcome.event, outcome.hold));
+  } catch (error) {
+    if (shouldCreateOrder && paymentId) {
+      await Payment.updateOne(
+        { _id: paymentId, status: "creating" },
+        { $set: { status: "failed", failureReason: "Order creation failed.", updatedAt: new Date() } },
+      );
+    }
+    return next(error);
+  }
+}
+
+async function finalizeCapturedPayment(paymentId, gatewayPayment) {
+  return withTransaction(async (session) => {
+    const payment = await Payment.findById(paymentId).session(session);
+    if (!payment || !payment.orderId) return { error: [404, "Payment attempt not found."] };
+    if (
+      gatewayPayment.order_id !== payment.orderId ||
+      gatewayPayment.amount !== payment.amountMinor ||
+      gatewayPayment.currency !== payment.currency ||
+      gatewayPayment.status !== "captured" ||
+      gatewayPayment.captured !== true
+    ) {
+      return { error: [409, "Razorpay payment details do not match this order."] };
+    }
+    if (payment.bookingId) {
+      const existing = await Booking.findById(payment.bookingId).session(session);
+      return existing ? { booking: await bookingResponse(existing, session), payment } : { error: [409, "Booking record is unavailable."] };
+    }
+
+    const event = await lockEvent(payment.eventId, session);
+    const hold = await Hold.findOne({ _id: payment.holdId, userId: payment.userId }).session(session);
+    const now = new Date();
+    if (!event || !hold || hold.status !== "active" || hold.expiresAt <= now) {
+      if (event) await expireEventHolds(event._id, session, now);
+      payment.status = "refund_required";
+      payment.gatewayPaymentId = gatewayPayment.id;
+      payment.method = gatewayPayment.method || null;
+      payment.paymentDate = gatewayPayment.created_at ? new Date(gatewayPayment.created_at * 1000) : now;
+      payment.updatedAt = now;
+      await payment.save({ session });
+      return { refundRequired: true, payment };
+    }
+
+    const existingBooking = await Booking.findOne({ holdId: hold._id }).session(session);
+    if (existingBooking) {
+      payment.status = "refund_required";
+      payment.gatewayPaymentId = gatewayPayment.id;
+      payment.method = gatewayPayment.method || null;
+      payment.paymentDate = gatewayPayment.created_at ? new Date(gatewayPayment.created_at * 1000) : now;
+      payment.updatedAt = now;
+      await payment.save({ session });
+      return { refundRequired: true, payment };
+    }
+
+    const updatedHold = await Hold.updateOne(
+      { _id: hold._id, userId: payment.userId, status: "active", expiresAt: { $gt: now } },
+      { $set: { status: "confirmed" } },
+      { session },
+    );
+    if (!updatedHold.modifiedCount) {
+      await expireEventHolds(hold.eventId, session, now);
+      payment.status = "refund_required";
+      payment.gatewayPaymentId = gatewayPayment.id;
+      payment.method = gatewayPayment.method || null;
+      payment.paymentDate = gatewayPayment.created_at ? new Date(gatewayPayment.created_at * 1000) : now;
+      payment.updatedAt = now;
+      await payment.save({ session });
+      return { refundRequired: true, payment };
+    }
+
+    const booking = new Booking({
+      _id: await nextId("bookings", session),
+      eventId: hold.eventId,
+      userId: payment.userId,
+      holdId: hold._id,
+      seats: hold.seats,
+      seatNumbers: hold.seatNumbers,
+      city: event.city || null,
+      startsAt: event.startsAt || null,
+      endsAt: event.endsAt || null,
+      idempotencyKey: `payment:${payment._id}`,
+      status: "confirmed",
+      paymentStatus: "paid",
+      paymentId: payment._id,
+      subtotalMinor: payment.subtotalMinor,
+      taxMinor: payment.taxMinor,
+      amountMinor: payment.amountMinor,
+      currency: payment.currency,
+      confirmationId: randomUUID(),
+      createdAt: now,
+    });
+    await booking.save({ session });
+    await Seat.updateMany(
+      { holdId: hold._id, status: "held", active: true },
+      { $set: { status: "booked", bookingId: booking._id } },
+      { session },
+    );
+    payment.status = "captured";
+    payment.bookingId = booking._id;
+    payment.gatewayPaymentId = gatewayPayment.id;
+    payment.method = gatewayPayment.method || null;
+    payment.paymentDate = gatewayPayment.created_at ? new Date(gatewayPayment.created_at * 1000) : now;
+    payment.updatedAt = now;
+    await payment.save({ session });
+    return { booking: await bookingResponse(booking, session), payment };
+  });
+}
+
+async function refundExpiredPayment(payment) {
+  if (!payment.gatewayPaymentId || !["refund_required", "refund_failed"].includes(payment.status)) return payment;
+  try {
+    const refund = await razorpayRequest(`/payments/${encodeURIComponent(payment.gatewayPaymentId)}/refund`, {
+      method: "POST",
+      body: {
+        amount: payment.amountMinor,
+        notes: { seatbook_payment_id: String(payment._id), seatbook_hold_id: String(payment.holdId) },
+      },
+    });
+    return Payment.findOneAndUpdate(
+      { _id: payment._id, status: { $in: ["refund_required", "refund_failed"] } },
+      { $set: { status: "refunded", refundId: refund.id, updatedAt: new Date() } },
+      { new: true },
+    ).then(async (updated) => {
+      if (updated?.bookingId) {
+        await Booking.updateOne({ _id: updated.bookingId }, { $set: { paymentStatus: "refunded" } });
+      }
+      return updated;
+    });
+  } catch (error) {
+    await Payment.updateOne(
+      { _id: payment._id, status: "refund_required" },
+      { $set: { status: "refund_failed", failureReason: "Automatic refund request failed.", updatedAt: new Date() } },
+    );
+    if (payment.bookingId) {
+      await Booking.updateOne({ _id: payment.bookingId }, { $set: { paymentStatus: "refund_failed" } });
+    }
+    console.error("Could not refund a captured payment after its seat hold expired.", error);
+    return Payment.findById(payment._id);
+  }
+}
+
+async function verifyRazorpayPayment(req, res, next) {
+  const paymentId = routeId(req.body?.paymentId);
+  const orderId = String(req.body?.orderId || "");
+  const gatewayPaymentId = String(req.body?.razorpayPaymentId || "");
+  const signature = String(req.body?.razorpaySignature || "");
+  if (!paymentId || !orderId || !gatewayPaymentId || !signature) {
+    return sendError(res, 400, "Payment verification details are incomplete.");
+  }
+  const config = getRazorpayConfig();
+  if (!config) return sendError(res, 503, "Razorpay TEST mode is not configured.");
+  try {
+    const payment = await Payment.findOne({ _id: paymentId, userId: req.user.id, orderId });
+    if (!payment) return sendError(res, 404, "Payment order not found.");
+    const expected = createHmac("sha256", config.keySecret).update(`${orderId}|${gatewayPaymentId}`).digest("hex");
+    if (!safeHexEqual(signature, expected)) return sendError(res, 400, "Payment signature verification failed.");
+
+    const gatewayPayment = await razorpayRequest(`/payments/${encodeURIComponent(gatewayPaymentId)}`);
+    if (gatewayPayment.order_id !== orderId) return sendError(res, 409, "Payment does not belong to this order.");
+    if (gatewayPayment.status !== "captured" || gatewayPayment.captured !== true) {
+      if (gatewayPayment.status === "failed") {
+        await Payment.updateOne(
+          { _id: paymentId, userId: req.user.id, status: { $in: ["pending", "creating"] } },
+          { $set: { status: "failed", gatewayPaymentId, failureReason: "Payment was not captured.", updatedAt: new Date() } },
+        );
+      }
+      return sendError(res, 402, "Razorpay has not captured this payment. Your seats remain on hold until the timer expires.");
+    }
+    const outcome = await finalizeCapturedPayment(paymentId, gatewayPayment);
+    if (outcome.error) return sendError(res, outcome.error[0], outcome.error[1]);
+    if (outcome.refundRequired) {
+      const refunded = await refundExpiredPayment(outcome.payment);
+      return res.status(409).json({
+        error: refunded?.status === "refunded"
+          ? "The hold expired before payment verification. The captured payment has been refunded."
+          : "The hold expired before payment verification. The payment is queued for refund.",
+        payment_status: refunded?.status || "refund_required",
+      });
+    }
+    return res.json({ booking: outcome.booking, payment: paymentSummary(outcome.payment) });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+async function handleRazorpayWebhook(req, res, next) {
+  const config = getRazorpayConfig();
+  if (!config) return sendError(res, 503, "Razorpay webhook verification is not configured.");
+  if (!Buffer.isBuffer(req.body)) return sendError(res, 400, "A raw Razorpay webhook body is required.");
+  const signature = req.get("X-Razorpay-Signature") || "";
+  const expected = createHmac("sha256", config.webhookSecret).update(req.body).digest("hex");
+  if (!safeHexEqual(signature, expected)) return sendError(res, 400, "Razorpay webhook signature verification failed.");
+
+  let payload;
+  try {
+    payload = JSON.parse(req.body.toString("utf8"));
+  } catch {
+    return sendError(res, 400, "Razorpay webhook payload is invalid.");
+  }
+  try {
+    const gatewayPayment = payload?.payload?.payment?.entity;
+    if (!gatewayPayment?.order_id || !gatewayPayment?.id) return res.json({ received: true });
+    const payment = await Payment.findOne({ orderId: gatewayPayment.order_id });
+    if (!payment) return sendError(res, 404, "Payment order not found.");
+    if (payload.event === "payment.captured") {
+      const outcome = await finalizeCapturedPayment(payment._id, gatewayPayment);
+      if (outcome.error) return sendError(res, outcome.error[0], outcome.error[1]);
+      if (outcome.refundRequired) await refundExpiredPayment(outcome.payment);
+    } else if (payload.event === "payment.failed" && !payment.bookingId) {
+      await Payment.updateOne(
+        { _id: payment._id, status: { $in: ["creating", "pending"] } },
+        {
+          $set: {
+            status: "failed",
+            gatewayPaymentId: gatewayPayment.id,
+            failureReason: String(payload?.payload?.payment?.entity?.error_description || "Payment failed.").slice(0, 250),
+            updatedAt: new Date(),
+          },
+        },
+      );
+    }
+    return res.json({ received: true });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+function paymentSummary(payment, event = null) {
+  return {
+    id: payment._id,
+    booking_id: payment.bookingId,
+    hold_id: payment.holdId,
+    event_id: payment.eventId,
+    event_name: event?.name || null,
+    city: event?.city || null,
+    event_date: event?.startsAt || null,
+    order_id: payment.orderId,
+    payment_id: payment.gatewayPaymentId,
+    method: payment.method,
+    refund_id: payment.refundId,
+    status: payment.status,
+    amount_minor: payment.amountMinor,
+    subtotal_minor: payment.subtotalMinor,
+    tax_minor: payment.taxMinor,
+    currency: payment.currency,
+    payment_date: payment.paymentDate,
+    booking_date: payment.createdAt,
+  };
 }
 
 async function sweepExpiredHolds() {
@@ -593,7 +1073,62 @@ app.put("/api/admin/events/:eventId/poster", authenticate, requireAdmin, express
 
 app.get("/api/admin/bookings", authenticate, requireAdmin, async (_req, res, next) => {
   try {
-    return res.json({ reservations: await reservationRows({ admin: true }) });
+    const eventDate = parseUtcDate(_req.query.eventDate);
+    const bookingDate = parseUtcDate(_req.query.bookingDate);
+    if (eventDate.error || bookingDate.error) {
+      return sendError(res, 400, eventDate.error || bookingDate.error);
+    }
+    let reservations = await reservationRows({ admin: true });
+    if (eventDate.date) {
+      reservations = reservations.filter((item) => item.starts_at && isSameUtcDate(item.starts_at, eventDate.date));
+    }
+    if (bookingDate.date) {
+      reservations = reservations.filter((item) => isSameUtcDate(item.booked_at || item.created_at, bookingDate.date));
+    }
+    return res.json({ reservations });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.get("/api/admin/payments", authenticate, requireAdmin, async (req, res, next) => {
+  const eventDate = parseUtcDate(req.query.eventDate);
+  const bookingDate = parseUtcDate(req.query.bookingDate);
+  const status = String(req.query.status || "");
+  const paymentStatuses = ["creating", "pending", "failed", "captured", "refund_required", "refunded", "refund_failed"];
+  if (eventDate.error || bookingDate.error) return sendError(res, 400, eventDate.error || bookingDate.error);
+  if (status && !paymentStatuses.includes(status)) return sendError(res, 400, "Choose a valid payment status.");
+  try {
+    let paymentFilter = status ? { status } : {};
+    if (bookingDate.date) {
+      paymentFilter.createdAt = { $gte: bookingDate.date, $lt: nextUtcDate(bookingDate.date) };
+    }
+    if (eventDate.date) {
+      const eventIds = await Event.distinct("_id", {
+        startsAt: { $gte: eventDate.date, $lt: nextUtcDate(eventDate.date) },
+      });
+      paymentFilter.eventId = { $in: eventIds };
+    }
+    const payments = await Payment.find(paymentFilter).sort({ createdAt: -1 }).lean();
+    const events = await Event.find({ _id: { $in: [...new Set(payments.map((item) => item.eventId))] } })
+      .select("_id name city startsAt").lean();
+    const eventById = new Map(events.map((event) => [event._id, event]));
+    const rows = payments.map((payment) => paymentSummary(payment, eventById.get(payment.eventId)));
+    const paidPayments = payments.filter((item) => ["captured", "refund_failed"].includes(item.status));
+    const paidBookingIds = paidPayments.filter((item) => item.bookingId).map((item) => item.bookingId);
+    const confirmedBookings = paidBookingIds.length
+      ? await Booking.find({ _id: { $in: paidBookingIds }, status: "confirmed" }).select("seats amountMinor").lean()
+      : [];
+    return res.json({
+      payments: rows,
+      summary: {
+        revenue_minor: paidPayments.reduce((sum, item) => sum + item.amountMinor, 0),
+        tickets_sold: confirmedBookings.reduce((sum, item) => sum + item.seats, 0),
+        successful: rows.filter((item) => item.status === "captured").length,
+        pending: rows.filter((item) => ["creating", "pending"].includes(item.status)).length,
+        failed: rows.filter((item) => item.status === "failed").length,
+      },
+    });
   } catch (error) {
     return next(error);
   }
@@ -613,9 +1148,20 @@ app.post("/api/admin/bookings/:bookingId/cancel", authenticate, requireAdmin, as
         { $set: { status: "released", active: false } },
         { session },
       );
-      return {};
+      let paymentId = null;
+      if (booking.paymentId) {
+        const payment = await Payment.findById(booking.paymentId).session(session);
+        if (payment?.status === "captured") {
+          payment.status = "refund_required";
+          payment.updatedAt = new Date();
+          await payment.save({ session });
+          paymentId = payment._id;
+        }
+      }
+      return { paymentId };
     });
     if (result.error) return sendError(res, result.error[0], result.error[1]);
+    if (result.paymentId) await refundExpiredPayment(await Payment.findById(result.paymentId));
     return res.status(204).end();
   } catch (error) {
     return next(error);
@@ -627,6 +1173,54 @@ app.get("/api/events", authenticate, async (_req, res, next) => {
   if (filters.error) return sendError(res, 400, filters.error);
   try {
     return res.json({ events: await fetchEvents(filters) });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.get("/api/events/:eventId/dates", authenticate, async (req, res, next) => {
+  const eventId = routeId(req.params.eventId);
+  if (!eventId) return sendError(res, 404, "Event not found.");
+  try {
+    const event = await Event.findOne({ _id: eventId, status: "published" })
+      .select("city cityNormalized startsAt endsAt").lean();
+    if (!event) return sendError(res, 404, "Event not found.");
+    if (req.query.city && normalizeCity(req.query.city) !== event.cityNormalized) {
+      return res.json({ dates: [] });
+    }
+    return res.json({
+      dates: event.startsAt ? [{
+        event_date: event.startsAt.toISOString().slice(0, 10),
+        starts_at: event.startsAt,
+        ends_at: event.endsAt,
+      }] : [],
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.get("/api/payments/config", authenticate, (_req, res) => {
+  const config = getRazorpayConfig();
+  return res.json({
+    enabled: Boolean(config),
+    key_id: config?.keyId || null,
+    currency: "INR",
+    tax_percent: taxPercent,
+    mode: "test",
+  });
+});
+
+app.post("/api/holds/:holdId/payments/order", authenticate, createRazorpayOrder);
+app.post("/api/payments/verify", authenticate, verifyRazorpayPayment);
+
+app.get("/api/me/payments", authenticate, async (req, res, next) => {
+  try {
+    const payments = await Payment.find({ userId: req.user.id }).sort({ createdAt: -1 }).lean();
+    const events = await Event.find({ _id: { $in: [...new Set(payments.map((item) => item.eventId))] } })
+      .select("_id name city startsAt").lean();
+    const eventById = new Map(events.map((event) => [event._id, event]));
+    return res.json({ payments: payments.map((payment) => paymentSummary(payment, eventById.get(payment.eventId))) });
   } catch (error) {
     return next(error);
   }
@@ -815,6 +1409,8 @@ async function confirmHold(req, res, next, holdId) {
       if (!event) return { error: [404, "Hold not found."] };
       await expireEventHolds(event._id, session);
       const hold = await Hold.findOne({ _id: holdId, userId: req.user.id }).session(session);
+      const amounts = calculatePaymentAmounts(event, hold.seats);
+      if (amounts.amountMinor > 0) return { error: [402, "Complete payment before confirming this booking."] };
       if (hold.status === "confirmed") {
         const existing = await Booking.findOne({ holdId: hold._id, userId: req.user.id }).session(session);
         if (existing) return { booking: await bookingResponse(existing, session) };
@@ -839,8 +1435,15 @@ async function confirmHold(req, res, next, holdId) {
         seatNumbers: hold.seatNumbers,
         city: event.city || null,
         startsAt: event.startsAt || null,
+        endsAt: event.endsAt || null,
         idempotencyKey: key,
         status: "confirmed",
+        paymentStatus: "not_required",
+        subtotalMinor: 0,
+        taxMinor: 0,
+        amountMinor: 0,
+        currency: event.currency || "INR",
+        confirmationId: randomUUID(),
         createdAt: now,
       });
       await booking.save({ session });
@@ -918,19 +1521,30 @@ app.delete("/api/bookings/:bookingId", authenticate, async (req, res, next) => {
       const found = await Booking.findOne({ _id: bookingId, userId: req.user.id }).select("eventId").session(session);
       if (!found) return { error: [404, "Booking not found."] };
       await lockEvent(found.eventId, session);
-      await Booking.updateOne(
-        { _id: bookingId, userId: req.user.id, status: "confirmed" },
-        { $set: { status: "cancelled" } },
-        { session },
-      );
+      const booking = await Booking.findOne({ _id: bookingId, userId: req.user.id }).session(session);
+      if (booking.status === "confirmed") {
+        booking.status = "cancelled";
+        await booking.save({ session });
+      }
       await Seat.updateMany(
         { bookingId, status: "booked", active: true },
         { $set: { status: "released", active: false } },
         { session },
       );
-      return {};
+      let paymentId = null;
+      if (booking.paymentId) {
+        const payment = await Payment.findById(booking.paymentId).session(session);
+        if (payment?.status === "captured") {
+          payment.status = "refund_required";
+          payment.updatedAt = new Date();
+          await payment.save({ session });
+          paymentId = payment._id;
+        }
+      }
+      return { paymentId };
     });
     if (outcome.error) return sendError(res, outcome.error[0], outcome.error[1]);
+    if (outcome.paymentId) await refundExpiredPayment(await Payment.findById(outcome.paymentId));
     return res.status(204).end();
   } catch (error) {
     return next(error);
@@ -980,6 +1594,7 @@ function eventFields(parsed) {
     city: parsed.city,
     cityNormalized: normalizeCity(parsed.city) || null,
     startsAt: parsed.startsAt,
+    endsAt: parsed.endsAt,
     pricePerSeat: parsed.price,
     currency: parsed.currency,
     seatingMode: parsed.seatingMode,
@@ -1000,7 +1615,7 @@ function holdResponse(hold) {
 }
 
 async function bookingResponse(booking, session = null) {
-  const eventQuery = Event.findById(booking.eventId).select("name city startsAt");
+  const eventQuery = Event.findById(booking.eventId).select("name city startsAt endsAt");
   if (session) eventQuery.session(session);
   const event = await eventQuery;
   return {
@@ -1012,6 +1627,15 @@ async function bookingResponse(booking, session = null) {
     event_name: event?.name || "Event",
     city: booking.city || event?.city || null,
     starts_at: booking.startsAt || event?.startsAt || null,
+    ends_at: booking.endsAt || event?.endsAt || null,
+    booked_at: booking.createdAt,
+    confirmation_id: booking.confirmationId,
+    payment_status: booking.paymentStatus,
+    payment_id: booking.paymentId,
+    subtotal_minor: booking.subtotalMinor,
+    tax_minor: booking.taxMinor,
+    amount_minor: booking.amountMinor,
+    currency: booking.currency,
     seat_numbers: booking.seatNumbers,
   };
 }

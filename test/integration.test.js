@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import test from "node:test";
 
 test("MongoDB booking inventory, ownership, expiry, and confirmation retries", {
@@ -13,11 +13,52 @@ test("MongoDB booking inventory, ownership, expiry, and confirmation retries", {
   process.env.JWT_SECRET = randomUUID() + randomUUID();
   process.env.HOLD_TTL_SECONDS = "1";
   process.env.PORT = "0";
+  process.env.RAZORPAY_KEY_ID = "rzp_test_seatbook";
+  process.env.RAZORPAY_KEY_SECRET = randomUUID() + randomUUID();
+  process.env.RAZORPAY_WEBHOOK_SECRET = randomUUID() + randomUUID();
+  process.env.GST_PERCENT = "18";
 
   const { connectDatabase, closeDatabase } = await import("../src/config/db.js");
   const mongoose = (await import("mongoose")).default;
-  const { Booking, User } = await import("../src/mongo/models.js");
+  const { Booking, Payment, User } = await import("../src/mongo/models.js");
   const { app } = await import("../src/server.js");
+  const originalFetch = globalThis.fetch;
+  const paymentById = new Map();
+  let gatewayOrderNumber = 0;
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(String(input));
+    if (url.origin !== "https://api.razorpay.com") return originalFetch(input, options);
+    if (url.pathname === "/v1/orders" && options.method === "POST") {
+      const requestBody = JSON.parse(options.body);
+      const number = ++gatewayOrderNumber;
+      const order = {
+        id: `order_test_${number}`,
+        amount: requestBody.amount,
+        currency: requestBody.currency,
+      };
+      paymentById.set(`pay_test_${number}`, {
+        id: `pay_test_${number}`,
+        order_id: order.id,
+        amount: order.amount,
+        currency: order.currency,
+        method: number === 1 ? "upi" : "card",
+        status: "captured",
+        captured: true,
+        created_at: Math.floor(Date.now() / 1000),
+      });
+      return new Response(JSON.stringify(order), { status: 200 });
+    }
+    const paymentMatch = url.pathname.match(/^\/v1\/payments\/([^/]+)$/);
+    if (paymentMatch && options.method !== "POST") {
+      const payment = paymentById.get(decodeURIComponent(paymentMatch[1]));
+      return new Response(JSON.stringify(payment || { error: "not_found" }), { status: payment ? 200 : 404 });
+    }
+    const refundMatch = url.pathname.match(/^\/v1\/payments\/([^/]+)\/refund$/);
+    if (refundMatch && options.method === "POST") {
+      return new Response(JSON.stringify({ id: `rfnd_${decodeURIComponent(refundMatch[1])}` }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ error: "unexpected_mock_request" }), { status: 404 });
+  };
   let server;
   let origin;
 
@@ -51,10 +92,12 @@ test("MongoDB booking inventory, ownership, expiry, and confirmation retries", {
       server.once("error", reject);
     });
     origin = `http://127.0.0.1:${server.address().port}`;
-    const [firstUser, secondUser] = await Promise.all([
-      signup(`${randomUUID()}@example.test`),
-      signup(`${randomUUID()}@example.test`),
-    ]);
+    const health = await request("/healthz");
+    assert.equal(health.response.status, 200);
+    assert.deepEqual(health.body, { status: "ok", database: "connected" });
+    const firstEmail = `${randomUUID()}@example.test`;
+    const secondEmail = `${randomUUID()}@example.test`;
+    const [firstUser, secondUser] = await Promise.all([signup(firstEmail), signup(secondEmail)]);
 
     const cities = ["Bengaluru", "Chennai", "Delhi", "Hyderabad", "Kochi", "Mumbai"];
     const cityDate = "2030-07-14";
@@ -259,6 +302,254 @@ test("MongoDB booking inventory, ownership, expiry, and confirmation retries", {
     assert.equal(Number(metadata.body.event.price_per_seat), 25);
     assert.equal((await request("/api/admin/events", { token: firstUser })).response.status, 403);
 
+    const paidEvent = await request("/api/events", {
+      token: firstUser,
+      method: "POST",
+      body: JSON.stringify({
+        name: "Paid event",
+        capacity: 3,
+        seatingMode: "general",
+        city: "Mumbai",
+        venue: "Payment Test Hall",
+        startsAt: "2030-07-14T18:00:00.000Z",
+        endsAt: "2030-07-14T21:00:00.000Z",
+        pricePerSeat: 125.5,
+      }),
+    });
+    assert.equal(paidEvent.response.status, 201);
+    const paidEventDates = await request(`/api/events/${paidEvent.body.event.id}/dates?city=Mumbai`, { token: firstUser });
+    assert.equal(paidEventDates.body.dates.length, 1);
+    assert.equal(paidEventDates.body.dates[0].event_date, "2030-07-14");
+    assert.equal(paidEventDates.body.dates[0].ends_at, "2030-07-14T21:00:00.000Z");
+    assert.deepEqual(
+      (await request(`/api/events/${paidEvent.body.event.id}/dates?city=Delhi`, { token: firstUser })).body.dates,
+      [],
+    );
+    const paidHold = await request(`/api/events/${paidEvent.body.event.id}/holds`, {
+      token: firstUser,
+      method: "POST",
+      body: JSON.stringify({ seats: 2 }),
+    });
+    assert.equal(paidHold.response.status, 201);
+    const paymentKey = "paid-event-order-retry";
+    const orderRequest = () => request(`/api/holds/${paidHold.body.hold.id}/payments/order`, {
+      token: firstUser,
+      method: "POST",
+      headers: { "Idempotency-Key": paymentKey },
+    });
+    const createdOrder = await orderRequest();
+    assert.equal(createdOrder.response.status, 201);
+    assert.equal(createdOrder.body.payment.amount, 29618);
+    assert.equal(createdOrder.body.payment.subtotal, 25100);
+    assert.equal(createdOrder.body.payment.tax, 4518);
+    assert.equal((await orderRequest()).body.payment.order_id, createdOrder.body.payment.order_id);
+    assert.equal(gatewayOrderNumber, 1, "an idempotent retry must not create another gateway order");
+    const anotherPaidHold = await request(`/api/events/${paidEvent.body.event.id}/holds`, {
+      token: firstUser,
+      method: "POST",
+      body: JSON.stringify({ seats: 1 }),
+    });
+    assert.equal(anotherPaidHold.response.status, 201);
+    assert.equal((await request(`/api/holds/${anotherPaidHold.body.hold.id}/payments/order`, {
+      token: firstUser,
+      method: "POST",
+      headers: { "Idempotency-Key": paymentKey },
+    })).response.status, 409);
+    assert.equal((await request(`/api/holds/${anotherPaidHold.body.hold.id}`, {
+      token: firstUser,
+      method: "DELETE",
+    })).response.status, 204);
+    const forbiddenDirectConfirmation = await request(`/api/holds/${paidHold.body.hold.id}/confirm`, {
+      token: firstUser,
+      method: "POST",
+      headers: { "Idempotency-Key": "paid-booking-direct-confirm" },
+    });
+    assert.equal(forbiddenDirectConfirmation.response.status, 402);
+    const orderId = createdOrder.body.payment.order_id;
+    const gatewayPaymentId = "pay_test_1";
+    const paymentSignature = createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+      .update(`${orderId}|${gatewayPaymentId}`)
+      .digest("hex");
+    const paymentPayload = {
+      paymentId: createdOrder.body.payment.id,
+      orderId,
+      razorpayPaymentId: gatewayPaymentId,
+      razorpaySignature: paymentSignature,
+    };
+    assert.equal((await request("/api/payments/verify", {
+      token: secondUser,
+      method: "POST",
+      body: JSON.stringify(paymentPayload),
+    })).response.status, 404);
+    assert.equal((await request("/api/payments/verify", {
+      token: firstUser,
+      method: "POST",
+      body: JSON.stringify({ ...paymentPayload, razorpaySignature: "forged" }),
+    })).response.status, 400);
+    paymentById.get(gatewayPaymentId).status = "authorized";
+    paymentById.get(gatewayPaymentId).captured = false;
+    assert.equal((await request("/api/payments/verify", {
+      token: firstUser,
+      method: "POST",
+      body: JSON.stringify(paymentPayload),
+    })).response.status, 402);
+    paymentById.get(gatewayPaymentId).status = "captured";
+    paymentById.get(gatewayPaymentId).captured = true;
+    const verifiedPayment = await request("/api/payments/verify", {
+      token: firstUser,
+      method: "POST",
+      body: JSON.stringify(paymentPayload),
+    });
+    assert.equal(verifiedPayment.response.status, 200);
+    assert.equal(verifiedPayment.body.booking.payment_status, "paid");
+    assert.equal(verifiedPayment.body.booking.amount_minor, 29618);
+    assert.equal(verifiedPayment.body.booking.confirmation_id.length > 0, true);
+    assert.equal(verifiedPayment.body.booking.ends_at, "2030-07-14T21:00:00.000Z");
+    const paymentRetry = await request("/api/payments/verify", {
+      token: firstUser,
+      method: "POST",
+      body: JSON.stringify(paymentPayload),
+    });
+    assert.equal(paymentRetry.response.status, 200);
+    assert.equal(paymentRetry.body.booking.id, verifiedPayment.body.booking.id);
+    assert.equal(await Booking.countDocuments({ holdId: paidHold.body.hold.id }), 1);
+    const paidBookingRecord = await Booking.findById(verifiedPayment.body.booking.id).lean();
+    assert.equal(paidBookingRecord.city, "Mumbai");
+    assert.equal(paidBookingRecord.startsAt.toISOString(), "2030-07-14T18:00:00.000Z");
+    assert.equal(paidBookingRecord.endsAt.toISOString(), "2030-07-14T21:00:00.000Z");
+    assert.equal(paidBookingRecord.amountMinor, 29618);
+    const paymentRecord = await Payment.findById(createdOrder.body.payment.id).lean();
+    assert.equal(paymentRecord.status, "captured");
+    assert.equal(paymentRecord.gatewayPaymentId, gatewayPaymentId);
+    assert.equal(paymentRecord.method, "upi");
+    const userPayments = await request("/api/me/payments", { token: firstUser });
+    assert.ok(userPayments.body.payments.some((payment) => payment.id === paymentRecord._id && payment.status === "captured"));
+    assert.equal((await request("/api/admin/payments", { token: firstUser })).response.status, 403);
+    await User.updateOne({ email: firstEmail }, { $set: { role: "admin" } });
+    const bookingDate = new Date().toISOString().slice(0, 10);
+    const filteredAdminBookings = await request(
+      `/api/admin/bookings?eventDate=2030-07-14&bookingDate=${bookingDate}`,
+      { token: firstUser },
+    );
+    assert.equal(filteredAdminBookings.response.status, 200);
+    assert.ok(filteredAdminBookings.body.reservations.some(
+      (item) => item.id === verifiedPayment.body.booking.id && item.amount_minor === 29618,
+    ));
+    const filteredAdminPayments = await request(
+      `/api/admin/payments?eventDate=2030-07-14&bookingDate=${bookingDate}&status=captured`,
+      { token: firstUser },
+    );
+    assert.equal(filteredAdminPayments.response.status, 200);
+    assert.ok(filteredAdminPayments.body.payments.some((item) => item.id === paymentRecord._id));
+    assert.equal(filteredAdminPayments.body.summary.revenue_minor, 29618);
+    assert.equal(filteredAdminPayments.body.summary.tickets_sold, 2);
+    assert.equal((await request(`/api/bookings/${verifiedPayment.body.booking.id}`, { token: secondUser })).response.status, 404);
+    assert.equal((await request(`/api/bookings/${verifiedPayment.body.booking.id}`, {
+      token: firstUser,
+      method: "DELETE",
+    })).response.status, 204);
+    assert.equal((await Payment.findById(paymentRecord._id)).status, "refunded");
+    assert.equal((await Booking.findById(verifiedPayment.body.booking.id)).paymentStatus, "refunded");
+
+    const webhookHold = await request(`/api/events/${paidEvent.body.event.id}/holds`, {
+      token: firstUser,
+      method: "POST",
+      body: JSON.stringify({ seats: 1 }),
+    });
+    const webhookOrder = await request(`/api/holds/${webhookHold.body.hold.id}/payments/order`, {
+      token: firstUser,
+      method: "POST",
+      headers: { "Idempotency-Key": "webhook-order-test" },
+    });
+    const webhookGatewayPayment = [...paymentById.values()].find((item) => item.order_id === webhookOrder.body.payment.order_id);
+    const webhookPayload = Buffer.from(JSON.stringify({
+      event: "payment.captured",
+      payload: { payment: { entity: webhookGatewayPayment } },
+    }));
+    const webhookSignature = createHmac("sha256", process.env.RAZORPAY_WEBHOOK_SECRET)
+      .update(webhookPayload)
+      .digest("hex");
+    assert.equal((await request("/api/payments/webhook", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Razorpay-Signature": "forged" },
+      body: webhookPayload,
+    })).response.status, 400);
+    const webhookRequest = () => request("/api/payments/webhook", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Razorpay-Signature": webhookSignature },
+      body: webhookPayload,
+    });
+    assert.equal((await webhookRequest()).response.status, 200);
+    assert.equal((await webhookRequest()).response.status, 200);
+    assert.equal(await Booking.countDocuments({ holdId: webhookHold.body.hold.id }), 1);
+    assert.equal((await Payment.findById(webhookOrder.body.payment.id)).method, "card");
+
+    const failedHold = await request(`/api/events/${paidEvent.body.event.id}/holds`, {
+      token: firstUser,
+      method: "POST",
+      body: JSON.stringify({ seats: 1 }),
+    });
+    const failedOrder = await request(`/api/holds/${failedHold.body.hold.id}/payments/order`, {
+      token: firstUser,
+      method: "POST",
+      headers: { "Idempotency-Key": "failed-payment-order" },
+    });
+    const failedGatewayPayment = [...paymentById.values()].find((item) => item.order_id === failedOrder.body.payment.order_id);
+    failedGatewayPayment.status = "failed";
+    failedGatewayPayment.captured = false;
+    failedGatewayPayment.error_description = "Payment was declined.";
+    const failedPayload = Buffer.from(JSON.stringify({
+      event: "payment.failed",
+      payload: { payment: { entity: failedGatewayPayment } },
+    }));
+    const failedSignature = createHmac("sha256", process.env.RAZORPAY_WEBHOOK_SECRET)
+      .update(failedPayload)
+      .digest("hex");
+    const failedWebhook = await request("/api/payments/webhook", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Razorpay-Signature": failedSignature },
+      body: failedPayload,
+    });
+    assert.equal(failedWebhook.response.status, 200);
+    assert.equal((await Payment.findById(failedOrder.body.payment.id)).status, "failed");
+    assert.equal((await Payment.findById(failedOrder.body.payment.id)).failureReason, "Payment was declined.");
+    assert.equal(await Booking.countDocuments({ holdId: failedHold.body.hold.id }), 0);
+
+    const expiringPaidEvent = await request("/api/events", {
+      token: firstUser,
+      method: "POST",
+      body: JSON.stringify({ name: "Expired paid event", capacity: 1, pricePerSeat: 20 }),
+    });
+    const expiringPaidHold = await request(`/api/events/${expiringPaidEvent.body.event.id}/holds`, {
+      token: firstUser,
+      method: "POST",
+      body: JSON.stringify({ seats: 1 }),
+    });
+    const expiringPaidOrder = await request(`/api/holds/${expiringPaidHold.body.hold.id}/payments/order`, {
+      token: firstUser,
+      method: "POST",
+      headers: { "Idempotency-Key": "expired-payment-order" },
+    });
+    const expiredGatewayPayment = [...paymentById.values()].find((item) => item.order_id === expiringPaidOrder.body.payment.order_id);
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    const lateCapturedPayment = await request("/api/payments/verify", {
+      token: firstUser,
+      method: "POST",
+      body: JSON.stringify({
+        paymentId: expiringPaidOrder.body.payment.id,
+        orderId: expiringPaidOrder.body.payment.order_id,
+        razorpayPaymentId: expiredGatewayPayment.id,
+        razorpaySignature: createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+          .update(`${expiringPaidOrder.body.payment.order_id}|${expiredGatewayPayment.id}`)
+          .digest("hex"),
+      }),
+    });
+    assert.equal(lateCapturedPayment.response.status, 409);
+    assert.equal(lateCapturedPayment.body.payment_status, "refunded");
+    assert.equal(await Booking.countDocuments({ holdId: expiringPaidHold.body.hold.id }), 0);
+    assert.equal((await request("/api/events", { token: secondUser })).body.events.find((event) => event.id === expiringPaidEvent.body.event.id).available, 1);
+    assert.equal((await Payment.findById(expiringPaidOrder.body.payment.id)).status, "refunded");
+
     const generalHold = await request(`/api/events/${generalId}/holds`, {
       token: firstUser, method: "POST", body: JSON.stringify({ seats: 2 }),
     });
@@ -281,6 +572,7 @@ test("MongoDB booking inventory, ownership, expiry, and confirmation retries", {
     }
   } finally {
     if (server) await new Promise((resolve) => server.close(resolve));
+    globalThis.fetch = originalFetch;
     if (mongoose.connection.readyState === 1) await mongoose.connection.dropDatabase();
     await closeDatabase();
   }

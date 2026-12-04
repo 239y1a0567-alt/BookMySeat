@@ -31,6 +31,7 @@ const eventSchema = new Schema({
   posterData: { type: Buffer, default: null },
   posterMime: { type: String, default: null },
   startsAt: { type: Date, default: null },
+  endsAt: { type: Date, default: null },
   venue: { type: String, default: null },
   venueId: { type: Number, default: null },
   city: { type: String, default: null },
@@ -80,11 +81,20 @@ const bookingSchema = new Schema({
   seatNumbers: { type: [String], default: [] },
   city: { type: String, default: null },
   startsAt: { type: Date, default: null },
+  endsAt: { type: Date, default: null },
   idempotencyKey: { type: String, required: true },
   status: { type: String, enum: ["confirmed", "cancelled"], default: "confirmed" },
+  paymentStatus: { type: String, enum: ["not_required", "paid", "refunded", "refund_required", "refund_failed", "legacy"], default: "not_required" },
+  paymentId: { type: Number, default: null },
+  subtotalMinor: { type: Number, default: 0, min: 0 },
+  taxMinor: { type: Number, default: 0, min: 0 },
+  amountMinor: { type: Number, default: 0, min: 0 },
+  currency: { type: String, default: "INR" },
+  confirmationId: { type: String, required: true },
   createdAt: { type: Date, default: Date.now },
 }, { versionKey: false, collection: "bookings" });
 bookingSchema.index({ userId: 1, idempotencyKey: 1 }, { unique: true });
+bookingSchema.index({ confirmationId: 1 }, { unique: true, sparse: true });
 bookingSchema.index({ eventId: 1, status: 1 });
 bookingSchema.index({ userId: 1, createdAt: -1 });
 
@@ -104,12 +114,36 @@ seatSchema.index({ holdId: 1, seatIndex: 1 });
 seatSchema.index({ bookingId: 1, seatIndex: 1 });
 
 const paymentSchema = new Schema({
-  bookingId: { type: Number, required: true },
-  status: { type: String, required: true },
-  amount: { type: Schema.Types.Decimal128, required: true },
+  _id: Number,
+  bookingId: { type: Number, default: null },
+  holdId: { type: Number, required: true },
+  eventId: { type: Number, required: true },
+  userId: { type: Number, required: true },
+  idempotencyKey: { type: String, required: true },
+  orderId: { type: String, default: null },
+  gatewayPaymentId: { type: String, default: null },
+  method: { type: String, default: null },
+  refundId: { type: String, default: null },
+  status: {
+    type: String,
+    enum: ["creating", "pending", "failed", "captured", "refund_required", "refunded", "refund_failed"],
+    required: true,
+  },
+  subtotalMinor: { type: Number, required: true, min: 0 },
+  taxMinor: { type: Number, required: true, min: 0 },
+  amountMinor: { type: Number, required: true, min: 0 },
   currency: { type: String, required: true },
+  paymentDate: { type: Date, default: null },
+  failureReason: { type: String, default: null },
   createdAt: { type: Date, default: Date.now },
+  updatedAt: { type: Date, default: Date.now },
 }, { versionKey: false, collection: "payments" });
+paymentSchema.index({ userId: 1, idempotencyKey: 1 }, { unique: true });
+paymentSchema.index({ orderId: 1 }, { unique: true, partialFilterExpression: { orderId: { $type: "string" } } });
+paymentSchema.index({ gatewayPaymentId: 1 }, { unique: true, partialFilterExpression: { gatewayPaymentId: { $type: "string" } } });
+paymentSchema.index({ holdId: 1, status: 1 });
+paymentSchema.index({ userId: 1, createdAt: -1 });
+paymentSchema.index({ eventId: 1, status: 1 });
 
 const counterSchema = new Schema({
   _id: { type: String },

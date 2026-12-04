@@ -177,6 +177,8 @@ try {
         startsAt: eventById.get(row.event_id)?.starts_at || null,
         idempotencyKey: row.idempotency_key,
         status: row.status,
+        paymentStatus: "legacy",
+        confirmationId: `legacy-${row.id}`,
         createdAt: row.created_at,
       })), { session });
     }

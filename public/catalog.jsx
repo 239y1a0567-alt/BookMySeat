@@ -212,7 +212,7 @@ function CatalogRoot() {
 
 const adminEmpty = {
   name: "", capacity: 100, seatsPerRow: 6, categoryId: "", description: "",
-  imageUrl: "", venue: "", city: "", startsAt: "", pricePerSeat: "",
+  imageUrl: "", venue: "", city: "", startsAt: "", endsAt: "", pricePerSeat: "",
   currency: "INR", seatingMode: "reserved", offerLabel: "",
 };
 
@@ -234,6 +234,11 @@ function AdminDashboard({ data }) {
   const [featured, setFeatured] = useState(false);
   const [demo, setDemo] = useState(false);
   const [bookings, setBookings] = useState([]);
+  const [payments, setPayments] = useState([]);
+  const [paymentSummary, setPaymentSummary] = useState({ revenue_minor: 0, tickets_sold: 0, successful: 0, pending: 0, failed: 0 });
+  const [eventDateFilter, setEventDateFilter] = useState("");
+  const [bookingDateFilter, setBookingDateFilter] = useState("");
+  const [paymentStatusFilter, setPaymentStatusFilter] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const categories = data?.categories || [];
@@ -244,8 +249,26 @@ function AdminDashboard({ data }) {
 
   async function loadBookings() {
     try {
-      const result = await adminRequest("/api/admin/bookings");
+      const query = new URLSearchParams();
+      if (eventDateFilter) query.set("eventDate", eventDateFilter);
+      if (bookingDateFilter) query.set("bookingDate", bookingDateFilter);
+      const suffix = query.toString();
+      const result = await adminRequest(`/api/admin/bookings${suffix ? `?${suffix}` : ""}`);
       setBookings(result.reservations);
+    } catch (error) {
+      setMessage(error.message);
+    }
+  }
+  async function loadPayments() {
+    try {
+      const query = new URLSearchParams();
+      if (eventDateFilter) query.set("eventDate", eventDateFilter);
+      if (bookingDateFilter) query.set("bookingDate", bookingDateFilter);
+      if (paymentStatusFilter) query.set("status", paymentStatusFilter);
+      const suffix = query.toString();
+      const result = await adminRequest(`/api/admin/payments${suffix ? `?${suffix}` : ""}`);
+      setPayments(result.payments);
+      setPaymentSummary(result.summary);
     } catch (error) {
       setMessage(error.message);
     }
@@ -258,10 +281,10 @@ function AdminDashboard({ data }) {
       setMessage(error.message);
     }
   }
-  useEffect(() => { loadBookings(); loadAdminEvents(); }, []);
+  useEffect(() => { loadBookings(); loadPayments(); loadAdminEvents(); }, []);
   useEffect(() => {
     window.seatBookRefreshAdmin = async () => {
-      await Promise.all([loadBookings(), loadAdminEvents()]);
+      await Promise.all([loadBookings(), loadPayments(), loadAdminEvents()]);
     };
     return () => { delete window.seatBookRefreshAdmin; };
   }, []);
@@ -288,6 +311,7 @@ function AdminDashboard({ data }) {
       venue: event.venue || "",
       city: event.city || "",
       startsAt: event.starts_at ? dateTimeLocal(event.starts_at) : "",
+      endsAt: event.ends_at ? dateTimeLocal(event.ends_at) : "",
       pricePerSeat: event.price_per_seat ?? "",
       currency: event.currency || "INR",
       seatingMode: event.seating_mode || "reserved",
@@ -313,6 +337,7 @@ function AdminDashboard({ data }) {
       categoryId: form.categoryId ? Number(form.categoryId) : null,
       pricePerSeat: form.pricePerSeat === "" ? null : Number(form.pricePerSeat),
       startsAt: form.startsAt ? new Date(form.startsAt).toISOString() : null,
+      endsAt: form.endsAt ? new Date(form.endsAt).toISOString() : null,
       status,
       featured,
       isDemo: demo,
@@ -395,6 +420,9 @@ function AdminDashboard({ data }) {
         ),
         h("div", { className: "admin-field-row" },
           h("label", null, "Date & time", h("input", { name: "startsAt", type: "datetime-local", value: form.startsAt, onChange: updateField })),
+          h("label", null, "End date & time", h("input", { name: "endsAt", type: "datetime-local", value: form.endsAt, onChange: updateField })),
+        ),
+        h("div", { className: "admin-field-row" },
           h("label", null, "Ticket price", h("input", { name: "pricePerSeat", type: "number", min: 0, step: "0.01", value: form.pricePerSeat, onChange: updateField })),
         ),
         h("div", { className: "admin-field-row" },
@@ -420,13 +448,44 @@ function AdminDashboard({ data }) {
         )) : h("p", { className: "admin-empty" }, "No events yet."),
       ),
     ),
-    h("section", { className: "admin-bookings" }, h("div", { className: "admin-subheading" }, h("h3", null, "Reservations"), h("button", { type: "button", className: "text-action", onClick: loadBookings }, "Refresh")),
+    h("section", { className: "admin-bookings" },
+      h("div", { className: "admin-subheading" }, h("h3", null, "Customer bookings and payments")),
+      h("div", { className: "admin-payment-filters" },
+        h("label", null, "Event date", h("input", { type: "date", value: eventDateFilter, onChange: (event) => setEventDateFilter(event.target.value) })),
+        h("label", null, "Booking date", h("input", { type: "date", value: bookingDateFilter, onChange: (event) => setBookingDateFilter(event.target.value) })),
+        h("label", null, "Payment status", h("select", { value: paymentStatusFilter, onChange: (event) => setPaymentStatusFilter(event.target.value) },
+          h("option", { value: "" }, "All statuses"),
+          ["pending", "captured", "failed", "refunded", "refund_required", "refund_failed"].map((value) => h("option", { key: value, value }, value.replaceAll("_", " "))),
+        )),
+        h("button", { type: "button", className: "button button-quiet", onClick: () => { loadBookings(); loadPayments(); } }, "Apply filters"),
+      ),
+      h("div", { className: "admin-payment-metrics" },
+        h("article", null, h("span", null, "Captured revenue"), h("strong", null, formatMinor(paymentSummary.revenue_minor))),
+        h("article", null, h("span", null, "Tickets sold"), h("strong", null, paymentSummary.tickets_sold)),
+        h("article", null, h("span", null, "Successful / pending / failed"), h("strong", null, `${paymentSummary.successful} / ${paymentSummary.pending} / ${paymentSummary.failed}`)),
+      ),
+      h("div", { className: "admin-subheading" }, h("h4", null, `Bookings (${bookings.length})`), h("button", { type: "button", className: "text-action", onClick: loadBookings }, "Refresh bookings")),
       bookings.length ? h("div", { className: "admin-booking-list" }, bookings.map((item) => h("article", { key: `${item.kind}-${item.id}`, className: "admin-booking-row" },
-        h("div", null, h("strong", null, item.event_name), h("span", null, `${item.user_email} · ${item.seats} ticket${Number(item.seats) === 1 ? "" : "s"} · ${item.kind} · ${item.status}`)),
+        h("div", null, h("strong", null, item.event_name), h("span", null, `${item.user_email} · ${item.city || "No city"} · event ${item.starts_at ? formatDate(item.starts_at) : "date not set"} · booked ${formatDate(item.booked_at || item.created_at)} · ${item.seats} ticket${Number(item.seats) === 1 ? "" : "s"} · ${item.kind} · ${item.status}${item.kind === "booking" ? ` · ${item.payment_status} · ${formatMinor(item.amount_minor || 0, item.currency)}` : ""}${item.confirmation_id ? ` · ${item.confirmation_id}` : ""}`)),
         item.kind === "booking" && item.status === "confirmed" ? h("button", { type: "button", className: "text-action danger-action", disabled: busy, onClick: () => cancelBooking(item.id) }, "Cancel booking") : null,
       ))) : h("p", { className: "admin-empty" }, "No reservations found."),
+      h("div", { className: "admin-subheading" }, h("h4", null, `Payment transactions (${payments.length})`), h("button", { type: "button", className: "text-action", onClick: loadPayments }, "Refresh payments")),
+      payments.length ? h("div", { className: "admin-booking-list" }, payments.map((payment) => h("article", { key: payment.id, className: "admin-booking-row" },
+        h("div", null, h("strong", null, `${payment.event_name || "SeatBook event"} · ${formatMinor(payment.amount_minor, payment.currency)}`), h("span", null, `${payment.status} · ${payment.city || "No city"} · event ${payment.event_date ? formatDate(payment.event_date) : "date not set"} · booked ${formatDate(payment.booking_date)} · ${payment.order_id || "order pending"}${payment.payment_id ? ` · ${payment.payment_id}` : ""}`)),
+      ))) : h("p", { className: "admin-empty" }, "No payment transactions match these filters."),
     ),
   );
+}
+
+function formatDate(value) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+function formatMinor(amount, currency = "INR") {
+  const value = Number(amount);
+  if (!Number.isSafeInteger(value) || !/^[A-Z]{3}$/.test(currency || "")) return "—";
+  return new Intl.NumberFormat(undefined, { style: "currency", currency }).format(value / 100);
 }
 
 function AdminRoot() {

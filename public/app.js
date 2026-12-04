@@ -7,6 +7,7 @@ const authHeading = document.querySelector("#auth-heading");
 const authSwitchCopy = document.querySelector("#auth-switch-copy");
 const eventRoot = document.querySelector("#events");
 const reservationRoot = document.querySelector("#reservations");
+const paymentRoot = document.querySelector("#payments");
 const eventDialog = document.querySelector("#event-dialog");
 const dialogContent = document.querySelector("#dialog-content");
 const notice = document.querySelector("#notice");
@@ -85,6 +86,10 @@ let seatPage = 0;
 let seatMapRequestId = 0;
 let dialogHoldId = null;
 let dialogConfirmedBooking = null;
+let dialogConfirmedPayment = null;
+let pendingPaymentOrder = null;
+let paymentFailureMessage = "";
+let lastSelectedPaymentMethod = "upi";
 let expiryRefreshInFlight = false;
 let lastExpiryRefreshAt = 0;
 let dismissedExpiredHoldIds = new Set();
@@ -237,6 +242,8 @@ document.querySelectorAll(".booking-filter").forEach((button) => {
       filter.classList.toggle("selected", filter === button);
       filter.setAttribute("aria-pressed", String(filter === button));
     });
+
+    document.querySelector("#refresh-payments").addEventListener("click", () => refresh({ showErrors: true }));
     renderReservations();
   });
 });
@@ -277,11 +284,42 @@ eventDialog.addEventListener("click", (event) => {
     handleReservationAction(actionButton);
     return;
   }
+  const checkoutButton = event.target.closest("[data-payment-checkout]");
+  if (checkoutButton) {
+    openRazorpayCheckout(checkoutButton.dataset.paymentCheckout || lastSelectedPaymentMethod);
+    return;
+  }
+  const retryPaymentButton = event.target.closest("[data-retry-payment]");
+  if (retryPaymentButton) {
+    paymentFailureMessage = "";
+    openRazorpayCheckout(lastSelectedPaymentMethod);
+    return;
+  }
+  const paymentMethodButton = event.target.closest("[data-payment-method]");
+  if (paymentMethodButton) {
+    lastSelectedPaymentMethod = paymentMethodButton.dataset.paymentMethod;
+    paymentFailureMessage = "";
+    openRazorpayCheckout(lastSelectedPaymentMethod);
+    return;
+  }
+  const ticketButton = event.target.closest("[data-download-ticket]");
+  if (ticketButton && dialogConfirmedBooking) {
+    downloadTicket(dialogConfirmedBooking, dialogConfirmedPayment);
+    return;
+  }
+  const viewBookingsButton = event.target.closest("[data-view-bookings]");
+  if (viewBookingsButton) {
+    eventDialog.close();
+    window.location.hash = "my-bookings";
+    document.querySelector("#my-bookings").scrollIntoView({ behavior: "smooth" });
+    return;
+  }
   const selectAgain = event.target.closest("[data-select-seats-again]");
   if (selectAgain) {
     if (dialogHoldId) dismissedExpiredHoldIds.add(String(dialogHoldId));
     dialogHoldId = null;
     dialogConfirmedBooking = null;
+    dialogConfirmedPayment = null;
     selectedSeatNumbers = new Set();
     document.querySelector("#dialog-hold-panel").hidden = true;
     document.querySelector(".seat-selection").hidden = false;
@@ -336,6 +374,7 @@ eventDialog.addEventListener("submit", async (event) => {
     syncServerTime(result.hold.created_at);
     dialogHoldId = result.hold.id;
     dialogConfirmedBooking = null;
+    dialogConfirmedPayment = null;
     reservations = [
       {
         kind: "hold",
@@ -380,22 +419,25 @@ async function handleReservationAction(button) {
   const { action, id, kind } = button.dataset;
   button.disabled = true;
   const originalLabel = button.textContent;
-  button.textContent = action === "confirm" ? "Confirming…" : "Cancelling…";
+  button.textContent = action === "confirm" ? "Preparing checkout…" : "Cancelling…";
   try {
     if (action === "confirm") {
-      const result = await api(`/api/holds/${id}/confirm`, {
-        method: "POST",
-        headers: { "Idempotency-Key": getIdempotencyKey(id) },
-      });
-      if (String(dialogHoldId) === String(id)) dialogConfirmedBooking = result.booking;
-      notify("Booking confirmed. Have a great time.");
+      const eventId = button.dataset.eventId || eventDialog.dataset.eventId;
+      if (eventId && (!eventDialog.open || String(eventDialog.dataset.eventId) !== String(eventId))) {
+        openEvent(eventId);
+      }
+      dialogHoldId = Number(id);
+      syncDialogReservation();
+      await startPayment(id);
     } else {
       await api(`/api/${kind === "hold" ? "holds" : "bookings"}/${id}`, { method: "DELETE" });
       if (String(dialogHoldId) === String(id)) dialogHoldId = null;
+      pendingPaymentOrder = null;
+      dialogConfirmedPayment = null;
       notify(kind === "hold" ? "Your hold has been released." : "Booking cancelled.");
     }
     await refresh({ showErrors: true });
-    if (eventDialog.open) await refreshDialogInventory({ preserveSelection: true });
+    if (eventDialog.open && !pendingPaymentOrder) await refreshDialogInventory({ preserveSelection: true });
   } catch (error) {
     notify(error.message, "error");
     button.disabled = false;
@@ -403,6 +445,132 @@ async function handleReservationAction(button) {
     await refresh();
     if (eventDialog.open) await refreshDialogInventory({ preserveSelection: true });
   }
+}
+
+async function startPayment(holdId) {
+  const key = getPaymentIdempotencyKey(holdId);
+  const result = await api(`/api/holds/${holdId}/payments/order`, {
+    method: "POST",
+    headers: { "Idempotency-Key": key },
+  });
+  if (result.free_booking) {
+    const booking = await api(`/api/holds/${holdId}/confirm`, {
+      method: "POST",
+      headers: { "Idempotency-Key": getIdempotencyKey(holdId) },
+    });
+    dialogConfirmedBooking = booking.booking;
+    dialogConfirmedPayment = null;
+    pendingPaymentOrder = null;
+    notify("Free booking confirmed.");
+    syncDialogReservation();
+    return;
+  }
+  pendingPaymentOrder = result;
+  paymentFailureMessage = "";
+  syncDialogReservation();
+}
+
+async function openRazorpayCheckout(paymentMethod = "upi") {
+  if (!pendingPaymentOrder?.payment?.order_id || !pendingPaymentOrder.key_id) {
+    notify("Payment order is unavailable. Please try again.", "error");
+    return;
+  }
+  const methods = {
+    upi: { label: "UPI", instrument: { method: "upi", flows: ["intent", "qr"] } },
+    google_pay: { label: "Google Pay", instrument: { method: "upi", flows: ["intent", "qr"], apps: ["google_pay"] } },
+    phonepe: { label: "PhonePe", instrument: { method: "upi", flows: ["intent", "qr"], apps: ["phonepe"] } },
+    paytm: { label: "Paytm", instrument: { method: "upi", flows: ["intent", "qr"], apps: ["paytm"] } },
+    debit_card: { label: "Debit Card", instrument: { method: "card", types: ["debit"] } },
+    credit_card: { label: "Credit Card", instrument: { method: "card", types: ["credit"] } },
+    netbanking: { label: "Net Banking", instrument: { method: "netbanking" } },
+  };
+  const selectedMethod = methods[paymentMethod] || methods.upi;
+  try {
+    await loadRazorpayCheckout();
+    const order = pendingPaymentOrder;
+    const checkout = new window.Razorpay({
+      key: order.key_id,
+      amount: order.payment.amount,
+      currency: order.payment.currency,
+      name: "SeatBook",
+      description: order.payment.event_name,
+      order_id: order.payment.order_id,
+      theme: { color: "#c3f56a" },
+      config: {
+        display: {
+          blocks: {
+            selected_method: {
+              name: selectedMethod.label,
+              instruments: [selectedMethod.instrument],
+            },
+          },
+          sequence: ["block.selected_method"],
+          preferences: { show_default_blocks: false },
+        },
+      },
+      modal: {
+        ondismiss: () => {
+          paymentFailureMessage = "Checkout was closed before payment verification. Your hold remains active until its timer expires.";
+          syncDialogReservation();
+        },
+      },
+      handler: async (gatewayResult) => {
+        try {
+          const result = await api("/api/payments/verify", {
+            method: "POST",
+            body: JSON.stringify({
+              paymentId: order.payment.id,
+              orderId: gatewayResult.razorpay_order_id,
+              razorpayPaymentId: gatewayResult.razorpay_payment_id,
+              razorpaySignature: gatewayResult.razorpay_signature,
+            }),
+          });
+          dialogConfirmedBooking = result.booking;
+          dialogConfirmedPayment = result.payment;
+          pendingPaymentOrder = null;
+          paymentFailureMessage = "";
+          notify("Payment verified and booking confirmed.");
+          syncDialogReservation();
+          await refresh({ showErrors: true });
+        } catch (error) {
+          paymentFailureMessage = error.message;
+          syncDialogReservation();
+          notify(error.message, "error");
+          await refresh();
+        }
+      },
+    });
+    checkout.on("payment.failed", (failure) => {
+      paymentFailureMessage = failure?.error?.description || "Payment was not completed. No booking was confirmed.";
+      clearPaymentIdempotencyKey(order.payment.hold_id);
+      syncDialogReservation();
+      notify(paymentFailureMessage, "error");
+    });
+    checkout.open();
+  } catch (error) {
+    paymentFailureMessage = error.message;
+    syncDialogReservation();
+    notify(error.message, "error");
+  }
+}
+
+function loadRazorpayCheckout() {
+  if (window.Razorpay) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const existing = document.querySelector('script[data-razorpay-checkout]');
+    if (existing) {
+      existing.addEventListener("load", resolve, { once: true });
+      existing.addEventListener("error", () => reject(new Error("Razorpay Checkout could not be loaded.")), { once: true });
+      return;
+    }
+    const script = document.createElement("script");
+    script.src = "https://checkout.razorpay.com/v1/checkout.js";
+    script.async = true;
+    script.dataset.razorpayCheckout = "true";
+    script.onload = resolve;
+    script.onerror = () => reject(new Error("Razorpay Checkout could not be loaded."));
+    document.head.appendChild(script);
+  });
 }
 
 document.querySelector("#menu-toggle").addEventListener("click", () => {
@@ -541,6 +709,9 @@ function openEvent(eventId) {
       item.status === "expired" && !dismissedExpiredHoldIds.has(String(item.id))
     ))?.id || null;
   dialogConfirmedBooking = null;
+  dialogConfirmedPayment = null;
+  pendingPaymentOrder = null;
+  paymentFailureMessage = "";
   eventDialog.dataset.eventId = event.id;
   selectedSeatNumbers = new Set();
   seatDataByLabel = new Map();
@@ -560,11 +731,13 @@ function openEvent(eventId) {
       ${event.description ? `<p class="detail-description">${escapeHtml(event.description)}</p>` : ""}
       <div class="detail-facts">
         ${date ? `<span><b aria-hidden="true">◷</b>${escapeHtml(date)}</span>` : ""}
+        ${event.ends_at ? `<span><b aria-hidden="true">◴</b>Ends ${escapeHtml(formatOptionalDate(event.ends_at))}</span>` : ""}
         ${venue || event.city ? `<span><b aria-hidden="true">⌖</b>${escapeHtml([venue, event.city].filter(Boolean).join(" · "))}</span>` : ""}
         ${event.category_name ? `<span><b aria-hidden="true">${details.icon}</b>${escapeHtml(event.parent_category_name)} · ${escapeHtml(event.category_name)}</span>` : ""}
         ${event.price_per_seat !== null && event.price_per_seat !== undefined ? `<span><b aria-hidden="true">₹</b>From ${escapeHtml(formatPrice(event.price_per_seat, event.currency))}</span>` : ""}
         <span><b aria-hidden="true">◉</b><span id="detail-available-seats">${available} of ${Number(event.capacity)} seats available</span></span>
       </div>
+      ${event.starts_at ? `<label class="event-date-picker">Select event date and time<select id="event-date-select" disabled><option>Loading available dates…</option></select></label>` : ""}
       <div class="detail-divider"></div>
       <div id="dialog-hold-panel" class="dialog-hold-panel" hidden></div>
       ${renderBookingInterface(event, available)}
@@ -572,11 +745,37 @@ function openEvent(eventId) {
   </div>`;
   if (!eventDialog.open) eventDialog.showModal();
   syncDialogReservation();
+  if (event.starts_at) loadEventDates(event);
   if (event.seating_mode === "general") {
     currentSeatMap = { event };
     updateSeatSummary();
   } else {
     loadSeatMap(event.id);
+  }
+}
+
+async function loadEventDates(event) {
+  const select = document.querySelector("#event-date-select");
+  if (!select) return;
+  try {
+    const city = event.city ? `?city=${encodeURIComponent(event.city)}` : "";
+    const result = await api(`/api/events/${event.id}/dates${city}`);
+    const dates = Array.isArray(result.dates) ? result.dates : [];
+    if (!dates.length) {
+      select.innerHTML = '<option value="">No event dates are available</option>';
+      select.disabled = true;
+      return;
+    }
+    select.innerHTML = dates.map((item) => {
+      const label = [formatOptionalDate(item.starts_at), item.ends_at ? `Ends ${formatOptionalDate(item.ends_at)}` : ""]
+        .filter(Boolean).join(" · ");
+      return `<option value="${escapeHtml(item.starts_at)}">${escapeHtml(label)}</option>`;
+    }).join("");
+    select.disabled = false;
+  } catch (error) {
+    select.innerHTML = '<option value="">Event dates could not be loaded</option>';
+    select.disabled = true;
+    notify(error.message, "error");
   }
 }
 
@@ -610,11 +809,30 @@ function syncDialogReservation() {
 
   if (dialogConfirmedBooking) {
     const seats = Array.isArray(dialogConfirmedBooking.seat_numbers) ? dialogConfirmedBooking.seat_numbers : [];
-    panel.innerHTML = `<section class="dialog-hold-confirmed">
-      <p class="eyebrow">BOOKING CONFIRMED</p>
-      <h3>Your seats are yours.</h3>
-      <p>${seats.length ? `Confirmed seats: ${seats.map(escapeHtml).join(", ")}.` : "Your booking is confirmed."}</p>
-      <button class="button button-accent" type="button" id="close-confirmed-booking">Done <span aria-hidden="true">✓</span></button>
+    const booking = dialogConfirmedBooking;
+    const payment = dialogConfirmedPayment;
+    const paid = booking.payment_status === "paid" && payment?.status === "captured";
+    const paymentMethod = payment?.method ? paymentMethodLabel(payment.method) : "Not required";
+    panel.innerHTML = `<section class="dialog-hold-confirmed payment-success-page">
+      <p class="eyebrow">${paid ? "PAYMENT SUCCESSFUL!" : "BOOKING CONFIRMED"}</p>
+      <h3>${paid ? "Your payment is confirmed." : "Your seats are yours."}</h3>
+      <div class="payment-success-details">
+        <p><span>Booking ID</span><strong>${escapeHtml(booking.confirmation_id || booking.id)}</strong></p>
+        ${paid ? `<p><span>Transaction ID</span><strong>${escapeHtml(payment.payment_id || "Verified")}</strong></p>` : ""}
+        <p><span>Event</span><strong>${escapeHtml(booking.event_name || "Event")}</strong></p>
+        <p><span>Event date &amp; time</span><strong>${escapeHtml(formatOptionalDate(booking.starts_at) || "Not specified")}</strong></p>
+        <p><span>Booking date &amp; time</span><strong>${escapeHtml(formatOptionalDate(booking.booked_at || booking.created_at) || "Not available")}</strong></p>
+        <p><span>City</span><strong>${escapeHtml(booking.city || "Not specified")}</strong></p>
+        <p><span>Selected seats</span><strong>${seats.length ? seats.map(escapeHtml).join(", ") : "General admission"}</strong></p>
+        <p><span>Ticket quantity</span><strong>${escapeHtml(booking.seats)}</strong></p>
+        <p><span>Total amount paid</span><strong>${escapeHtml(formatMinorAmount(payment?.amount_minor ?? booking.amount_minor, booking.currency))}</strong></p>
+        <p><span>Payment method</span><strong>${escapeHtml(paymentMethod)}</strong></p>
+        <p><span>Payment status</span><strong>${paid ? "SUCCESSFUL" : "Not required"}</strong></p>
+      </div>
+      <div class="dialog-hold-actions">
+        <button class="button button-accent" type="button" data-download-ticket>Download Ticket</button>
+        <button class="quiet-button" type="button" data-view-bookings>View My Bookings</button>
+      </div>
     </section>`;
     panel.hidden = false;
     seatSelection.hidden = true;
@@ -632,6 +850,43 @@ function syncDialogReservation() {
   if (!hold) return;
   if (hold.status === "active" && new Date(hold.expires_at).getTime() > currentServerTime()) {
     const seatNumbers = Array.isArray(hold.seat_numbers) ? hold.seat_numbers : [];
+    if (pendingPaymentOrder && String(pendingPaymentOrder.payment.hold_id) === String(hold.id)) {
+      const payment = pendingPaymentOrder.payment;
+      panel.innerHTML = `<section class="dialog-payment-page${paymentFailureMessage ? " payment-failed-page" : ""}">
+        <p class="eyebrow">SECURE CHECKOUT · TEST MODE</p>
+        <h3>${paymentFailureMessage ? "Payment Failed" : "Choose a payment method"}</h3>
+        <div class="payment-review-details">
+          <strong>${escapeHtml(payment.event_name || hold.event_name)}</strong>
+          <span>${escapeHtml(payment.city || hold.city || "")}</span>
+          <span>${hold.seats} ticket${Number(hold.seats) === 1 ? "" : "s"} · ${seatNumbers.map(escapeHtml).join(", ")}</span>
+          ${(payment.starts_at || hold.starts_at) ? `<span>${escapeHtml(formatOptionalDate(payment.starts_at || hold.starts_at))}${(payment.ends_at || hold.ends_at) ? ` · Ends ${escapeHtml(formatOptionalDate(payment.ends_at || hold.ends_at))}` : ""}</span>` : ""}
+        </div>
+        <div class="payment-breakdown">
+          <p><span>Tickets</span><strong>${escapeHtml(formatMinorAmount(payment.subtotal, payment.currency))}</strong></p>
+          <p><span>Taxes</span><strong>${escapeHtml(formatMinorAmount(payment.tax, payment.currency))}</strong></p>
+          <p class="payment-total"><span>Total payable</span><strong>${escapeHtml(formatMinorAmount(payment.amount, payment.currency))}</strong></p>
+        </div>
+        <p class="payment-methods">Choose a secure payment option. UPI apps and bank availability depend on your device and gateway support.</p>
+        ${paymentFailureMessage ? `<p class="payment-error" role="alert">${escapeHtml(paymentFailureMessage)}</p>` : ""}
+        <p class="payment-expiry">Seat hold expires in <strong data-payment-expiry="${escapeHtml(hold.expires_at)}">${escapeHtml(formatRemaining(hold.expires_at))}</strong>.</p>
+        <div class="payment-method-grid" aria-label="Available payment methods">
+          <button type="button" data-payment-method="upi"><span aria-hidden="true">↗</span>UPI</button>
+          <button type="button" data-payment-method="google_pay"><span aria-hidden="true">G</span>Google Pay</button>
+          <button type="button" data-payment-method="phonepe"><span aria-hidden="true">P</span>PhonePe</button>
+          <button type="button" data-payment-method="paytm"><span aria-hidden="true">P</span>Paytm</button>
+          <button type="button" data-payment-method="debit_card"><span aria-hidden="true">▰</span>Debit Card</button>
+          <button type="button" data-payment-method="credit_card"><span aria-hidden="true">▰</span>Credit Card</button>
+          <button type="button" data-payment-method="netbanking"><span aria-hidden="true">⌂</span>Net Banking</button>
+        </div>
+        <div class="dialog-hold-actions">
+          ${paymentFailureMessage ? '<button class="button button-accent" type="button" data-retry-payment>Retry Payment <span aria-hidden="true">→</span></button>' : ""}
+          <button class="quiet-button" type="button" data-action="cancel" data-kind="hold" data-id="${escapeHtml(hold.id)}">Release hold</button>
+        </div>
+      </section>`;
+      panel.hidden = false;
+      seatSelection.hidden = true;
+      return;
+    }
     panel.innerHTML = `<section class="dialog-hold-active">
       <p class="eyebrow">YOUR SEATS ARE TEMPORARILY RESERVED!</p>
       <div class="dialog-hold-summary">
@@ -643,7 +898,7 @@ function syncDialogReservation() {
         </div>
       </div>
       <div class="dialog-hold-actions">
-        <button class="button button-accent" type="button" data-action="confirm" data-kind="hold" data-id="${escapeHtml(hold.id)}">CONFIRM BOOKING <span aria-hidden="true">→</span></button>
+        <button class="button button-accent" type="button" data-action="confirm" data-kind="hold" data-id="${escapeHtml(hold.id)}">PROCEED TO PAYMENT <span aria-hidden="true">→</span></button>
         <button class="quiet-button" type="button" data-action="cancel" data-kind="hold" data-id="${escapeHtml(hold.id)}">Release hold</button>
       </div>
     </section>`;
@@ -655,6 +910,7 @@ function syncDialogReservation() {
     panel.innerHTML = `<section class="dialog-hold-expired">
       <p class="eyebrow">HOLD EXPIRED</p>
       <p>Your seat reservation time has expired. Please select your seats again.</p>
+      ${paymentFailureMessage ? `<p class="payment-error" role="alert">${escapeHtml(paymentFailureMessage)}</p>` : ""}
       <button class="button button-accent" type="button" data-select-seats-again>Select Seats Again <span aria-hidden="true">→</span></button>
     </section>`;
     panel.hidden = false;
@@ -665,6 +921,85 @@ function syncDialogReservation() {
   dialogHoldId = null;
   panel.hidden = true;
   seatSelection.hidden = false;
+}
+
+function formatMinorAmount(amount, currency = "INR") {
+  const minor = Number(amount);
+  if (!Number.isSafeInteger(minor) || minor < 0 || !/^[A-Z]{3}$/.test(currency)) return "—";
+  return new Intl.NumberFormat(undefined, { style: "currency", currency }).format(minor / 100);
+}
+
+function paymentMethodLabel(method) {
+  const labels = {
+    upi: "UPI",
+    card: "Card",
+    netbanking: "Net Banking",
+    wallet: "Wallet",
+    emi: "EMI",
+    paylater: "Pay Later",
+  };
+  return labels[method] || String(method).replace(/[_-]/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function downloadTicket(booking, payment) {
+  const ticketRows = [
+    `Booking ID: ${booking.confirmation_id || booking.id}`,
+    ...(payment?.payment_id ? [`Transaction ID: ${payment.payment_id}`] : []),
+    `Event: ${booking.event_name || "Event"}`,
+    `Event date and time: ${formatOptionalDate(booking.starts_at) || "Not specified"}`,
+    `Booking date and time: ${formatOptionalDate(booking.booked_at || booking.created_at) || "Not available"}`,
+    `City: ${booking.city || "Not specified"}`,
+    `Selected seats: ${booking.seat_numbers?.length ? booking.seat_numbers.join(", ") : "General admission"}`,
+    `Ticket quantity: ${booking.seats}`,
+    `Total amount: ${formatMinorAmount(payment?.amount_minor ?? booking.amount_minor, booking.currency)}`,
+    `Payment method: ${payment?.method ? paymentMethodLabel(payment.method) : "Not required"}`,
+    `Payment status: ${payment?.status === "captured" ? "SUCCESSFUL" : "Not required"}`,
+  ];
+  const escapePdfText = (value) => String(value)
+    .normalize("NFKD")
+    .replace(/[^\x20-\x7e]/g, "?")
+    .replace(/([\\()])/g, "\\$1");
+  const lines = ticketRows.flatMap((row) => {
+    const text = String(row);
+    const wrapped = [];
+    for (let offset = 0; offset < text.length; offset += 78) wrapped.push(text.slice(offset, offset + 78));
+    return wrapped.length ? wrapped : [""];
+  });
+  const stream = [
+    "BT",
+    "/F1 17 Tf",
+    "50 760 Td",
+    "(SEATBOOK - EVENT TICKET) Tj",
+    "/F1 10 Tf",
+    ...lines.flatMap((line) => ["0 -24 Td", `(${escapePdfText(line)}) Tj`]),
+    "ET",
+  ].join("\n");
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+  ];
+  let pdf = "%PDF-1.4\n";
+  const offsets = [0];
+  objects.forEach((object, index) => {
+    offsets.push(pdf.length);
+    pdf += `${index + 1} 0 obj\n${object}\nendobj\n`;
+  });
+  const xrefOffset = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const offset of offsets.slice(1)) pdf += `${String(offset).padStart(10, "0")} 00000 n \n`;
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF`;
+  const blobUrl = URL.createObjectURL(new Blob([pdf], { type: "application/pdf" }));
+  const link = document.createElement("a");
+  const ticketId = String(booking.confirmation_id || booking.id || "booking").replace(/[^a-z0-9_-]/gi, "-");
+  link.href = blobUrl;
+  link.download = `SeatBook-ticket-${ticketId}.pdf`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 0);
 }
 
 function renderPriceSummary(event) {
@@ -699,7 +1034,7 @@ function renderBookingInterface(event, available) {
             <button class="button button-quiet" id="cancel-seat-selection" type="button">Cancel</button>
           </div>
         </form>
-        <p class="hold-footnote"><span aria-hidden="true">✓</span> Your server-timed hold expires in five minutes.</p>
+        <p class="hold-footnote"><span aria-hidden="true">✓</span> Your server-timed hold expires in two minutes.</p>
       </div>
     </section>`;
   }
@@ -883,6 +1218,37 @@ function renderReservations() {
   reservationRoot.innerHTML = filtered.map(renderReservation).join("");
 }
 
+function renderPaymentHistory() {
+  if (!paymentRoot) return;
+  if (!paymentHistory.length) {
+    paymentRoot.innerHTML = '<div class="empty-state payment-empty"><span class="empty-icon" aria-hidden="true">₹</span><h3>No payments yet</h3><p>Payment attempts and completed transactions will appear here.</p></div>';
+    return;
+  }
+  paymentRoot.innerHTML = paymentHistory.map((payment) => `
+    <article class="payment-history-row">
+      <div class="payment-history-event">
+        <strong>${escapeHtml(payment.event_name || "SeatBook event")}</strong>
+        <span>${escapeHtml([payment.city, payment.event_date ? formatOptionalDate(payment.event_date) : ""].filter(Boolean).join(" · ") || "Event details unavailable")}</span>
+        <span>${payment.method ? `${escapeHtml(paymentMethodLabel(payment.method))} · ` : ""}Order ${escapeHtml(payment.order_id || "pending")}${payment.payment_id ? ` · Payment ${escapeHtml(payment.payment_id)}` : ""}</span>
+      </div>
+      <div class="payment-history-amount"><strong>${escapeHtml(formatMinorAmount(payment.amount_minor, payment.currency))}</strong><span>${escapeHtml(formatOptionalDate(payment.payment_date || payment.booking_date))}</span></div>
+      <span class="payment-status status-${escapeHtml(payment.status)}">${escapeHtml(paymentStatusLabel(payment.status))}</span>
+    </article>
+  `).join("");
+}
+
+function paymentStatusLabel(status) {
+  return ({
+    captured: "Paid",
+    pending: "Pending",
+    creating: "Starting",
+    failed: "Failed",
+    refunded: "Refunded",
+    refund_required: "Refund pending",
+    refund_failed: "Refund needs attention",
+  })[status] || status || "Unknown";
+}
+
 function renderReservation(item) {
   const isHold = item.kind === "hold";
   const expiredByTime = isHold && item.status === "active" && new Date(item.expires_at).getTime() <= currentServerTime();
@@ -909,8 +1275,14 @@ function renderReservation(item) {
       <p class="reservation-detail">${item.seats} seat${Number(item.seats) === 1 ? "" : "s"} <span class="detail-separator">·</span> ${escapeHtml(timeCopy)}</p>
       ${seatNumbers.length ? `<p class="reservation-seats">Seat${seatNumbers.length === 1 ? "" : "s"} ${seatNumbers.map(escapeHtml).join(", ")}</p>` : ""}
       ${canConfirm ? `<section class="reservation-hold-timer"><p class="eyebrow">YOUR SEATS ARE TEMPORARILY RESERVED!</p>${renderCountdown(item)}<span class="countdown-caption">Time remaining to confirm</span></section>` : ""}
+      ${item.kind === "booking" ? `<div class="booking-payment-details">
+        <span>${Number.isSafeInteger(item.amount_minor) ? (item.payment_status === "not_required" ? "Free booking" : `${item.payment_status === "paid" ? "Paid" : "Total"} ${escapeHtml(formatMinorAmount(item.amount_minor, item.currency))}`) : "Payment details unavailable"}</span>
+        <span>Payment: ${escapeHtml(paymentStatusLabel(item.payment_status))}</span>
+        <span>Booked: ${escapeHtml(formatOptionalDate(item.booked_at || item.created_at))}</span>
+        <span>Confirmation: ${escapeHtml(item.confirmation_id || `SB-${item.id}`)}</span>
+      </div>` : ""}
       <div class="reservation-actions">
-        ${canConfirm ? `<button class="button button-accent compact-button" data-action="confirm" data-kind="hold" data-id="${escapeHtml(item.id)}">CONFIRM BOOKING <span aria-hidden="true">→</span></button><button class="quiet-button" data-action="cancel" data-kind="hold" data-id="${escapeHtml(item.id)}">Release hold</button>` : ""}
+        ${canConfirm ? `<button class="button button-accent compact-button" data-action="confirm" data-kind="hold" data-id="${escapeHtml(item.id)}" data-event-id="${escapeHtml(item.event_id)}">Review & pay <span aria-hidden="true">→</span></button><button class="quiet-button" data-action="cancel" data-kind="hold" data-id="${escapeHtml(item.id)}">Release hold</button>` : ""}
         ${canCancel ? `<button class="quiet-button" data-action="cancel" data-kind="booking" data-id="${escapeHtml(item.id)}">Cancel booking</button>` : ""}
       </div>
     </div>
@@ -918,6 +1290,7 @@ function renderReservation(item) {
 }
 
 let reservations = [];
+let paymentHistory = [];
 
 function renderDataError(root, message, retryAttribute) {
   if (root === eventRoot) {
@@ -936,18 +1309,37 @@ async function refresh({ showErrors = false } = {}) {
   const eventQueryString = eventQuery.toString();
   const eventPath = eventQueryString ? `/api/events?${eventQueryString}` : "/api/events";
   try {
-    const [eventResult, reservationResult, categoryResult] = await Promise.all([
+    const [eventResult, reservationResult, categoryResult, paymentResult] = await Promise.all([
       api(eventPath),
       api("/api/me/reservations"),
       api("/api/categories"),
+      api("/api/me/payments"),
     ]);
     if (requestId !== refreshRequestId) return;
     events = eventResult.events;
     reservations = reservationResult.reservations;
     categories = categoryResult.categories;
+    paymentHistory = paymentResult.payments;
     syncServerTime(reservationResult.server_time);
+    if (eventDialog.open && pendingPaymentOrder &&
+        String(pendingPaymentOrder.payment.hold_id) === String(dialogHoldId)) {
+      const completedPayment = paymentHistory.find((payment) =>
+        String(payment.id) === String(pendingPaymentOrder.payment.id) &&
+        payment.status === "captured" &&
+        payment.booking_id
+      );
+      if (completedPayment) {
+        const bookingResult = await api(`/api/bookings/${completedPayment.booking_id}`);
+        if (requestId !== refreshRequestId) return;
+        dialogConfirmedBooking = bookingResult.booking;
+        dialogConfirmedPayment = completedPayment;
+        pendingPaymentOrder = null;
+        paymentFailureMessage = "";
+      }
+    }
     renderEvents();
     renderReservations();
+    renderPaymentHistory();
     window.seatBookUpdateAdmin?.({ categories, events });
     syncDialogReservation();
     if (eventDialog.open && eventDialog.dataset.eventId) {
@@ -984,6 +1376,10 @@ function updateHoldCountdowns() {
     if (label) label.textContent = formatRemaining(countdown.dataset.holdExpiry);
     if (ring) ring.style.strokeDashoffset = String(283 * (1 - Math.min(1, seconds / duration)));
     if (seconds === 0) hasExpiredHold = true;
+  }
+  for (const timer of document.querySelectorAll("[data-payment-expiry]")) {
+    timer.textContent = formatRemaining(timer.dataset.paymentExpiry);
+    if (new Date(timer.dataset.paymentExpiry).getTime() <= now) hasExpiredHold = true;
   }
   if (hasExpiredHold && !expiryRefreshInFlight && performance.now() - lastExpiryRefreshAt >= 3000) {
     expiryRefreshInFlight = true;
@@ -1026,6 +1422,36 @@ function getIdempotencyKey(holdId) {
     }
   }
   return key;
+}
+
+function getPaymentIdempotencyKey(holdId) {
+  const storageKey = `seatbook-payment-idempotency-${holdId}`;
+  let key = idempotencyKeys.get(storageKey);
+  try {
+    key = localStorage.getItem(storageKey) || key;
+  } catch {
+    // Keep retries stable for this page session when browser storage is unavailable.
+  }
+  if (!key) {
+    key = crypto.randomUUID();
+    idempotencyKeys.set(storageKey, key);
+    try {
+      localStorage.setItem(storageKey, key);
+    } catch {
+      // The in-memory key still covers retries until this page is closed.
+    }
+  }
+  return key;
+}
+
+function clearPaymentIdempotencyKey(holdId) {
+  const storageKey = `seatbook-payment-idempotency-${holdId}`;
+  idempotencyKeys.delete(storageKey);
+  try {
+    localStorage.removeItem(storageKey);
+  } catch {
+    // Nothing else is needed for an in-memory-only key.
+  }
 }
 
 async function start() {
